@@ -91,6 +91,32 @@ describe("CronStorage last-replayed report pointer", () => {
   });
 });
 
+describe("CronStorage.addRunRecord", () => {
+  it("returns the generated per-run id, matching the persisted record", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-store-"));
+    try {
+      const storage = new CronStorage(dir);
+      const id = storage.addRunRecord(rec({ jobId: "job-1" }));
+      expect(id).toBeTruthy();
+      expect(storage.getRunHistory().find((r) => r.id === id)?.jobId).toBe("job-1");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a distinct id per call, even for the same job", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-store-"));
+    try {
+      const storage = new CronStorage(dir);
+      const id1 = storage.addRunRecord(rec({ jobId: "job-1" }));
+      const id2 = storage.addRunRecord(rec({ jobId: "job-1" }));
+      expect(id1).not.toBe(id2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("CronStorage.setRunRecordSessionPath", () => {
   it("repoints a record's session file and persists it", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sched-store-"));

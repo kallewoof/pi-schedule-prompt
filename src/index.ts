@@ -115,7 +115,13 @@ export function resolveReplayTarget(
     const idx = history.length - n;
     return idx >= 0 && idx < history.length ? history[idx] : null;
   }
-  // Exact run-record jobId match first.
+  // Exact per-run id match first — this is what a notification's replay link
+  // actually points at (RunRecord.id, unique per fire).
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (history[i].id === arg) return history[i];
+  }
+  // Exact run-record jobId match next — preserves older/external links that
+  // only carry the job id (falls back to the newest run for that job).
   for (let i = history.length - 1; i >= 0; i--) {
     if (history[i].jobId === arg) return history[i];
   }
@@ -503,6 +509,7 @@ export default async function (pi: ExtensionAPI) {
     const details = message.details as
       | {
           jobId: string;
+          runId?: string;
           jobName: string;
           failureHint?: string;
           startTime?: string;
@@ -527,7 +534,7 @@ export default async function (pi: ExtensionAPI) {
     container.addChild(
       new Text(
         theme.fg(headColor, `${headIcon} ${headText}`) +
-          theme.fg("dim", `${timing} See /schedule-prompt replay ${details?.jobId ?? ""} to review.`),
+          theme.fg("dim", `${timing} See /schedule-prompt replay ${details?.runId ?? details?.jobId ?? ""} to review.`),
         0,
         0
       )

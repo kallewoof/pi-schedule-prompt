@@ -12,12 +12,13 @@ import {
   renderMessages,
   __resetSubprocessStateForTests,
 } from "./scheduler.js";
-import type { CronJob } from "./types.js";
+import type { CronJob, RunRecord } from "./types.js";
 
 // ---- mock factories ----
 
 function makeMockStorage(initialJobs: CronJob[] = []) {
   const store = new Map<string, CronJob>(initialJobs.map((j) => [j.id, { ...j }]));
+  let runRecordCounter = 0;
   return {
     _store: store,
     getAllJobs: vi.fn(() => [...store.values()]),
@@ -47,7 +48,7 @@ function makeMockStorage(initialJobs: CronJob[] = []) {
     getWidgetVisible: vi.fn(() => true),
     setWidgetVisible: vi.fn(),
     getRunHistory: vi.fn(() => []),
-    addRunRecord: vi.fn(),
+    addRunRecord: vi.fn((_record: Omit<RunRecord, "id">) => `mock-run-${++runRecordCounter}`),
   };
 }
 
@@ -2180,6 +2181,55 @@ describe("recurring guaranteed dedicated jobs schedule a retry on failure", () =
     await vi.advanceTimersByTimeAsync(RETRY_MS);
     expect(pi.exec).toHaveBeenCalledTimes(2);
   });
+
+  it("emits a distinct replay runId for the failed run vs. the successful retry (recurring-job regression)", async () => {
+    // Mirrors the real incident: a recurring guaranteed job fails, auto-retries
+    // ~10 minutes later, and succeeds. Both notifications must carry different
+    // replay ids — sharing job.id would make /schedule-prompt replay resolve
+    // the failure notification's link to the later, unrelated successful run.
+    const job: CronJob = {
+      id: "cron-1",
+      name: "Daily Check",
+      schedule: "0 0 8 * * *",
+      prompt: "check",
+      enabled: true,
+      type: "cron",
+      runCount: 0,
+      createdAt: new Date().toISOString(),
+      guaranteed: true,
+      dedicatedContext: true,
+    };
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    pi.exec.mockResolvedValueOnce({ stdout: "", stderr: "Connection error.", code: 0, killed: false });
+    pi.exec.mockResolvedValueOnce({
+      stdout: JSON.stringify({
+        type: "agent_end",
+        messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }],
+      }),
+      stderr: "",
+      code: 0,
+      killed: false,
+    });
+
+    const scheduler = makeScheduler(storage, pi);
+    await (scheduler as any).executeDedicatedJob(job);
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+
+    const endCalls = pi.sendMessage.mock.calls
+      .map((call: any) => call[0])
+      .filter((msg: any) => msg.customType === "scheduled_prompt_end");
+    expect(endCalls).toHaveLength(2);
+    const [failedEnd, successEnd] = endCalls;
+    expect(failedEnd.details.jobId).toBe("cron-1");
+    expect(successEnd.details.jobId).toBe("cron-1");
+    expect(failedEnd.details.runId).toBeTruthy();
+    expect(successEnd.details.runId).toBeTruthy();
+    expect(failedEnd.details.runId).not.toBe(successEnd.details.runId);
+    // The failure notification's own replay link must point at its own runId.
+    const failedBodyText = Array.isArray(failedEnd.content) ? failedEnd.content[0]?.text ?? "" : "";
+    expect(failedBodyText).toContain(`replay ${failedEnd.details.runId}`);
+  });
 });
 
 // ---- formatDedicatedRunOutput: session id capture (standalone/enter) ----
@@ -2220,6 +2270,23 @@ describe("formatDedicatedRunOutput: always emits diagnostic info (Bug 2)", () =>
     const { output } = formatDedicatedRunOutput("", "boom", 1, false, 2);
     expect(output).toContain("[exit=1 killed=false duration=2s]");
     expect(output).toContain("[stderr]\nboom");
+  });
+
+  it("only appends a [truncated=true] header segment when truncated is passed", () => {
+    const notTruncated = formatDedicatedRunOutput("", "", 0, true, 300);
+    expect(notTruncated.output).toContain("[exit=0 killed=true duration=300s]");
+    expect(notTruncated.output).not.toContain("truncated");
+
+    const truncated = formatDedicatedRunOutput("", "", 0, true, 300, true);
+    expect(truncated.output).toContain("[exit=0 killed=true duration=300s] [truncated=true]");
+  });
+
+  it("extracts a tail snippet from the pre-64KB-cap output", () => {
+    const stdout = Array.from({ length: 20 }, (_, i) =>
+      JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `chunk ${i}` }] } })
+    ).join("\n");
+    const { tailSnippet } = formatDedicatedRunOutput(stdout, "", 0, true, 300);
+    expect(tailSnippet).toContain("chunk 19");
   });
 
   it("falls back to raw stdout when it is not JSONL (legacy / non-JSON output)", () => {
@@ -2524,9 +2591,32 @@ describe("detectFailureHint", () => {
     expect(detectFailureHint("ETIMEDOUT 10.0.0.1")).toMatch(/transient|retry/);
   });
 
-  it("flags subprocess timeout when killed=true is in the diagnostic header", () => {
-    const out = "[exit=0 killed=true duration=1200s]\n\n[user]\nlong prompt";
-    expect(detectFailureHint(out)).toMatch(/-minute timeout/);
+  it("flags subprocess timeout when killed=true and duration is at the real timeout threshold", () => {
+    const out = "[exit=0 killed=true duration=3605s]\n\n[user]\nlong prompt";
+    expect(detectFailureHint(out)).toMatch(/hit the 60-minute timeout/);
+  });
+
+  it("does NOT blame the 60-minute timeout when killed=true but duration is far short of it", () => {
+    const out = "[exit=0 killed=true duration=1200s]\n\n[user]\nshort prompt";
+    const hint = detectFailureHint(out);
+    expect(hint).toMatch(/well short of the 60-minute timeout/);
+    expect(hint).not.toMatch(/hit the 60-minute timeout/);
+  });
+
+  it("blames the output cap, not the timeout, when truncated=true", () => {
+    const out = "[exit=0 killed=true duration=390s] [truncated=true]\n\n[user]\nlooping prompt";
+    const hint = detectFailureHint(out);
+    expect(hint).toMatch(/256MB output cap/);
+    expect(hint).not.toMatch(/-minute timeout/);
+  });
+
+  it("appends a tail snippet (capped at 3 lines / 500 bytes) to killed=true hints", () => {
+    const lines = Array.from({ length: 20 }, (_, i) => `line ${i}`).join("\n");
+    const out = `[exit=0 killed=true duration=1200s]\n\n${lines}`;
+    const hint = detectFailureHint(out);
+    expect(hint).toContain("Last output before kill:");
+    expect(hint).toContain("line 19");
+    expect(hint).not.toContain("line 16"); // only the last 3 lines (17,18,19) are kept
   });
 
   it("prefers the more specific guardrails hint over the generic timeout hint", () => {

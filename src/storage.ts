@@ -202,11 +202,13 @@ export class CronStorage {
     return this.load().runHistory ?? [];
   }
 
-  addRunRecord(record: Omit<RunRecord, "id">): void {
+  addRunRecord(record: Omit<RunRecord, "id">): string {
     const store = this.load();
     const history = store.runHistory ?? [];
-    history.push({ id: nanoid(10), ...record });
+    const id = nanoid(10);
+    history.push({ ...record, id });
     this.save({ ...store, runHistory: trimRunHistory(history) });
+    return id;
   }
 
   /** Standalone reports the user hasn't yet viewed or dismissed (newest last). */

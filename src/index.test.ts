@@ -256,6 +256,27 @@ describe("resolveReplayTarget", () => {
   it("returns null when nothing matches", () => {
     expect(resolveReplayTarget("nope", [makeRun({ jobId: "j1" })])).toBeNull();
   });
+
+  it("matches the exact per-run id over a newer run sharing the same jobId (recurring-job regression)", () => {
+    // Mirrors the real incident: a recurring job's first run fails, then an
+    // automatic retry (same jobId) succeeds later. The failure notification's
+    // replay link carries the *failed* run's own id — it must resolve to that
+    // run, not silently fall through to the newer, unrelated successful one.
+    const history = [
+      makeRun({ id: "run-failed", jobId: "job-1", status: "error" }),
+      makeRun({ id: "run-success", jobId: "job-1", status: "success" }),
+    ];
+    expect(resolveReplayTarget("run-failed", history)?.status).toBe("error");
+    expect(resolveReplayTarget("run-success", history)?.status).toBe("success");
+  });
+
+  it("falls back to jobId (newest wins) when the arg isn't a known per-run id", () => {
+    const history = [
+      makeRun({ id: "r1", jobId: "job-1", status: "error" }),
+      makeRun({ id: "r2", jobId: "job-1", status: "success" }),
+    ];
+    expect(resolveReplayTarget("job-1", history)?.status).toBe("success");
+  });
 });
 
 describe("formatReplayRecord", () => {

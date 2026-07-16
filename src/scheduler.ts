@@ -10,6 +10,14 @@ const GUARANTEED_RETRY_DELAY_MS = 10 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MS = 60 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MIN = DEDICATED_JOB_TIMEOUT_MS / 60_000;
 
+/** pi-mono's `execCommand` maxBuffer cap per stdout/stderr stream (see `ExecResult.truncated`). */
+const SUBPROCESS_MAX_OUTPUT_MB = 256;
+/** How close to the real timeout a kill still counts as "the timeout" (kill+drain slack). */
+const TIMEOUT_PROXIMITY_TOLERANCE_S = 60;
+/** Tail-snippet caps for "what was the agent doing right before it got killed". */
+const TAIL_MAX_LINES = 3;
+const TAIL_MAX_BYTES = 500;
+
 /**
  * How long a job may legitimately sit at `lastStatus === "running"` before a
  * startup recovery pass treats it as a crashed run. Sized just past the longest
@@ -1585,6 +1593,7 @@ export class CronScheduler {
     let status: "success" | "error" = "success";
     let output = "";
     let sessionFilePath: string | undefined;
+    let tailSnippet: string | undefined;
     const startMs = Date.now();
 
     try {
@@ -1599,8 +1608,11 @@ export class CronScheduler {
         { signal: controller.signal, timeout: DEDICATED_JOB_TIMEOUT_MS }
       );
       const durationS = Math.round((Date.now() - startMs) / 1000);
-      const formatted = formatDedicatedRunOutput(result.stdout, result.stderr, result.code, result.killed, durationS);
+      const formatted = formatDedicatedRunOutput(
+        result.stdout, result.stderr, result.code, result.killed, durationS, result.truncated ?? false
+      );
       output = formatted.output;
+      tailSnippet = formatted.tailSnippet;
       // Capture the subprocess session file so a `standalone` run can be entered
       // for follow-ups later. Cheap and harmless for plain dedicated runs too.
       sessionFilePath = resolveDedicatedSessionFile(formatted.sessionId) ?? undefined;
@@ -1625,7 +1637,7 @@ export class CronScheduler {
       inFlightDedicated.delete(job.id);
     }
 
-    this.captureRunRecordFromOutput(job, output, status, startTime, {
+    const runId = this.captureRunRecordFromOutput(job, output, status, startTime, {
       standalone: job.standalone ?? false,
       sessionFilePath,
     });
@@ -1660,15 +1672,17 @@ export class CronScheduler {
     // so any new jobs actually fire and any removed ones stop holding state.
     this.resyncTimersFromStorage();
 
-    const hint = status === "error" ? detectFailureHint(output) : null;
+    const hint = status === "error" ? detectFailureHint(output, tailSnippet) : null;
+    const replayId = runId ?? job.id;
     const endText = hint
-      ? `[Scheduled Prompt] Processing ended (failed). See /schedule-prompt replay ${job.id} to review.\n⚠️ Likely cause: ${hint}`
-      : `[Scheduled Prompt] Processing ended. See /schedule-prompt replay ${job.id} to review.`;
+      ? `[Scheduled Prompt] Processing ended (failed). See /schedule-prompt replay ${replayId} to review.\n⚠️ Likely cause: ${hint}`
+      : `[Scheduled Prompt] Processing ended. See /schedule-prompt replay ${replayId} to review.`;
     notify(
       "scheduled_prompt_end",
       endText,
       {
         jobId: job.id,
+        runId: replayId,
         jobName: job.name,
         failureHint: hint ?? undefined,
         startTime,
@@ -1815,7 +1829,7 @@ export class CronScheduler {
       inFlightCommand.delete(job.id);
     }
 
-    this.captureRunRecordFromOutput(job, output, status, startTime);
+    const runId = this.captureRunRecordFromOutput(job, output, status, startTime);
 
     if (job.type === "once") {
       if (status === "success" || !job.guaranteed) {
@@ -1857,6 +1871,7 @@ export class CronScheduler {
         output,
         {
           jobId: job.id,
+          runId,
           jobName: job.name,
           status,
           exitCode,
@@ -1887,9 +1902,9 @@ export class CronScheduler {
     status: "success" | "error",
     startTime: string | null,
     extra?: { standalone?: boolean; sessionFilePath?: string }
-  ): void {
+  ): string {
     const endTime = new Date().toISOString();
-    this.storage.addRunRecord({
+    return this.storage.addRunRecord({
       jobId: job.id,
       jobName: job.name,
       jobPrompt: job.prompt,
@@ -2086,9 +2101,10 @@ export function formatDedicatedRunOutput(
   stderr: string,
   code: number,
   killed: boolean,
-  durationS: number
-): { output: string; hasAgentEnd: boolean; sessionId: string | null } {
-  const header = `[exit=${code} killed=${killed} duration=${durationS}s]`;
+  durationS: number,
+  truncated = false
+): { output: string; hasAgentEnd: boolean; sessionId: string | null; tailSnippet: string } {
+  const header = `[exit=${code} killed=${killed} duration=${durationS}s]` + (truncated ? " [truncated=true]" : "");
   const events: Array<Record<string, unknown>> = [];
   let hasAgentEnd = false;
   // The first JSON line in `pi --mode json` is the session header
@@ -2178,6 +2194,9 @@ export function formatDedicatedRunOutput(
   }
 
   let output = sections.join("\n\n");
+  // Extracted before the head-preserving cap below, which discards the tail —
+  // exactly the part needed to see what a killed/looping run was doing last.
+  const tailSnippet = extractOutputTail(output);
   // Cap at 64 KB to keep storage bounded. Without this, a runaway agent that
   // emits multi-MB thinking blocks per run plus retained records can balloon
   // the storage file to hundreds of MB.
@@ -2186,7 +2205,28 @@ export function formatDedicatedRunOutput(
     const head = output.slice(0, MAX_OUTPUT_BYTES);
     output = `${head}\n\n[output truncated; full size = ${output.length} bytes]`;
   }
-  return { output, hasAgentEnd, sessionId };
+  return { output, hasAgentEnd, sessionId, tailSnippet };
+}
+
+/**
+ * Last few lines of a run's output, further clamped to a byte budget, for
+ * surfacing "what was the agent doing right before it got killed" inside a
+ * failure hint — without risking dumping MBs of duplicated content back into
+ * a chat notification.
+ */
+export function extractOutputTail(
+  output: string,
+  maxLines: number = TAIL_MAX_LINES,
+  maxBytes: number = TAIL_MAX_BYTES
+): string {
+  const trimmed = output.replace(/\s+$/, "");
+  if (!trimmed) return "";
+  const lines = trimmed.split("\n").slice(-maxLines).join("\n");
+  const buf = Buffer.from(lines, "utf8");
+  if (buf.length <= maxBytes) return lines;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start++; // don't split a UTF-8 codepoint
+  return buf.subarray(start).toString("utf8");
 }
 
 /**
@@ -2216,7 +2256,7 @@ function resolveDedicatedSessionFile(sessionId: string | null): string | null {
  * truncated output and the non-interactive subprocess can't answer the prompt),
  * read-only filesystems, model/connection errors, and unrecognized agent stalls.
  */
-export function detectFailureHint(output: string): string | null {
+export function detectFailureHint(output: string, tailSnippet?: string): string | null {
   // pi-guardrails path-access denial. Two flavours: explicit "no UI to confirm"
   // (mode=ask in a non-interactive subprocess) and the generic block string.
   const noUiMatch = output.match(/Access to ([^\s]+) is blocked \(outside working directory, no UI to confirm\)/);
@@ -2234,7 +2274,32 @@ export function detectFailureHint(output: string): string | null {
     return `network/connection error talking to the model provider. Likely transient — the next 10-min retry should clear it.`;
   }
   if (/killed=true/.test(output)) {
-    return `subprocess hit the ${DEDICATED_JOB_TIMEOUT_MIN}-minute timeout without finishing. Either the prompt is too large for one turn, or the agent got stuck in a loop.`;
+    const tail = (tailSnippet ?? extractOutputTail(output)).trim();
+    const tailSection = tail ? `\n\nLast output before kill:\n${tail}` : "";
+
+    if (/\[truncated=true\]/.test(output)) {
+      return (
+        `subprocess produced more than the ${SUBPROCESS_MAX_OUTPUT_MB}MB output cap and was killed — ` +
+        `almost certainly a runaway/looping subprocess (e.g. a repeated tool call or duplicated thinking ` +
+        `deltas), not a time-based timeout.${tailSection}`
+      );
+    }
+
+    const durationMatch = output.match(/duration=(\d+)s/);
+    const durationS = durationMatch ? parseInt(durationMatch[1], 10) : null;
+    const thresholdS = DEDICATED_JOB_TIMEOUT_MIN * 60;
+
+    if (durationS !== null && durationS >= thresholdS - TIMEOUT_PROXIMITY_TOLERANCE_S) {
+      return `subprocess hit the ${DEDICATED_JOB_TIMEOUT_MIN}-minute timeout without finishing. Either the prompt is too large for one turn, or the agent got stuck in a loop.${tailSection}`;
+    }
+    if (durationS !== null) {
+      return (
+        `subprocess was killed after only ${durationS}s — well short of the ${DEDICATED_JOB_TIMEOUT_MIN}-minute ` +
+        `timeout, so the timeout is not the cause. Likely an abort signal terminated it early; check for a ` +
+        `session restart or the stale-subprocess watchdog around this run's Started/Ended times.${tailSection}`
+      );
+    }
+    return `subprocess was killed (killed=true) but its runtime couldn't be parsed from the output; check Started/Ended and stderr before assuming a ${DEDICATED_JOB_TIMEOUT_MIN}-minute timeout.${tailSection}`;
   }
   return null;
 }
