@@ -11,9 +11,10 @@
 
 import * as fs from "fs";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import type { CronJob, RunRecord, SessionShutdownReason } from "./types.js";
+import { getMarkdownTheme } from "@mariozechner/pi-coding-agent";
+import type { CronJob, RunOutputBlock, RunRecord, SessionShutdownReason } from "./types.js";
 import { Key } from "@mariozechner/pi-tui";
-import { Container, Text } from "@mariozechner/pi-tui";
+import { Container, Markdown, Text } from "@mariozechner/pi-tui";
 import { CronStorage } from "./storage.js";
 import { CronScheduler, getDedicatedActivity, promoteSessionToResumable } from "./scheduler.js";
 import { createCronTool } from "./tool.js";
@@ -169,11 +170,167 @@ export function formatReplayRecord(record: RunRecord): string {
   ].join("\n");
 }
 
+/**
+ * Details payload for a `scheduled_report` custom message. The rich body lives
+ * here (not in `content`) so `convertToLlm` — which turns a custom message into
+ * a user message using only `content` — never feeds the whole transcript into
+ * the model's context. The renderer reads this to build the themed component.
+ */
+export interface ReportDetails {
+  jobName: string;
+  schedule: string;
+  jobPrompt: string;
+  jobType: string;
+  status: string;
+  /** ISO strings, pre-localized by the caller for display. */
+  startTime: string;
+  endTime: string;
+  /** Structured transcript; absent for older records / command runs. */
+  blocks?: RunOutputBlock[];
+  /** Flat fallback rendered as markdown when `blocks` is absent. */
+  output?: string;
+  /** Navigation footer lines (e.g. "N more reports awaiting review …"). */
+  navLines?: string[];
+}
+
+/**
+ * Build the themed component tree for a report, mirroring how a live session
+ * renders assistant text, thinking, and tool activity. `theme` is the live Theme
+ * passed to message renderers; `getMarkdownTheme()` supplies the markdown palette
+ * bound to the active theme.
+ */
+export function buildReportComponent(details: ReportDetails, theme: any): Container {
+  const container = new Container();
+  const mdTheme = getMarkdownTheme();
+  const textStyle = { color: (t: string) => theme.fg("text", t) };
+
+  // Header — mirrors formatReplayRecord's field block.
+  const statusColor = details.status === "success" ? "success" : "warning";
+  container.addChild(new Text(theme.fg("accent", `📋 ${details.jobName}`), 0, 0));
+  container.addChild(
+    new Text(
+      theme.fg("dim", `${details.jobType} · `) +
+        theme.fg(statusColor, details.status) +
+        theme.fg("dim", `  ·  ${details.schedule}`),
+      0,
+      0
+    )
+  );
+  container.addChild(new Text(theme.fg("dim", `Prompt: ${details.jobPrompt}`), 0, 0));
+  container.addChild(new Text(theme.fg("dim", "─".repeat(60)), 0, 0));
+
+  const blocks = details.blocks;
+  if (blocks && blocks.length > 0) {
+    for (const b of blocks) {
+      switch (b.kind) {
+        case "assistant":
+          container.addChild(new Markdown(b.text, 0, 0, mdTheme, textStyle));
+          break;
+        case "thinking":
+          container.addChild(
+            new Markdown(b.text, 0, 0, mdTheme, {
+              color: (t: string) => theme.fg("thinkingText", t),
+              italic: true,
+            })
+          );
+          break;
+        case "user":
+          container.addChild(
+            new Markdown(b.text, 0, 0, mdTheme, { color: (t: string) => theme.fg("dim", t) })
+          );
+          break;
+        case "toolCall": {
+          const args = b.args.length > 120 ? b.args.slice(0, 120) + "…" : b.args;
+          container.addChild(
+            new Text(theme.fg("accent", `⚙ ${b.name}`) + (args ? theme.fg("dim", ` ${args}`) : ""), 0, 0)
+          );
+          break;
+        }
+        case "toolResult": {
+          const oneLine = b.text.replace(/\s*\n\s*/g, " ").trim();
+          const clamped = oneLine.length > 200 ? oneLine.slice(0, 200) + "…" : oneLine;
+          container.addChild(
+            new Text(theme.fg(b.isError ? "warning" : "dim", `  ↳ ${clamped}`), 0, 0)
+          );
+          break;
+        }
+      }
+    }
+  } else {
+    // Older record or command run: no structured blocks — render the flat
+    // output string as markdown so it still gets emphasis/code formatting.
+    container.addChild(new Markdown(details.output || "(no output captured)", 0, 0, mdTheme, textStyle));
+  }
+
+  container.addChild(new Text(theme.fg("dim", "─".repeat(60)), 0, 0));
+  container.addChild(
+    new Text(theme.fg("dim", `Started: ${details.startTime}   Ended: ${details.endTime}`), 0, 0)
+  );
+  for (const line of details.navLines ?? []) {
+    container.addChild(new Text(theme.fg("dim", line), 0, 0));
+  }
+  return container;
+}
+
+/**
+ * Build the `ReportDetails` payload from a stored run record plus the navigation
+ * footer lines for the current review/replay position.
+ */
+export function buildReportDetails(record: RunRecord, navLines: string[]): ReportDetails {
+  return {
+    jobName: record.jobName,
+    schedule: record.schedule,
+    jobPrompt: record.jobPrompt,
+    jobType: record.jobType,
+    status: record.status,
+    startTime: new Date(record.startTime).toLocaleString(),
+    endTime: new Date(record.endTime).toLocaleString(),
+    blocks: record.blocks,
+    output: record.output,
+    navLines,
+  };
+}
+
+/**
+ * Emit a report to the transcript as a themed `scheduled_report` message when
+ * `pi.sendMessage` is available, otherwise fall back to the plain-text transient
+ * notification (RPC/print modes). The rich body goes in `details`; `content`
+ * carries only a short LLM-visible summary, and `triggerTurn: false` keeps a
+ * review/replay from starting a model turn. Returns true if the rich path was used.
+ */
+function emitReport(
+  pi: ExtensionAPI,
+  ctx: any,
+  record: RunRecord,
+  navLines: string[]
+): boolean {
+  const piAny = pi as any;
+  const hasSend = typeof piAny.sendMessage === "function";
+  const hasTheme = ctx?.ui?.theme && typeof ctx.ui.theme.fg === "function";
+  if (hasSend && hasTheme) {
+    const when = new Date(record.endTime).toLocaleString();
+    piAny.sendMessage(
+      {
+        customType: "scheduled_report",
+        content: [{ type: "text" as const, text: `Reviewed report: ${record.jobName} (${when})` }],
+        display: true,
+        details: buildReportDetails(record, navLines),
+      },
+      { triggerTurn: false }
+    );
+    return true;
+  }
+  const nav = navLines.length > 0 ? `\n\n${navLines.join("\n")}` : "";
+  ctx.ui.notify(readableNotify(ctx, `${formatReplayRecord(record)}${nav}`), "info");
+  return false;
+}
+
 async function handleReplay(
   arg: string,
   ctx: any,
   storage: CronStorage,
-  refresh: (ctx: any) => void
+  refresh: (ctx: any) => void,
+  pi: ExtensionAPI
 ): Promise<void> {
   const history = storage.getRunHistory();
   if (history.length === 0) {
@@ -185,7 +342,7 @@ async function handleReplay(
     ctx.ui.notify("No matching run found.", "error");
     return;
   }
-  ctx.ui.notify(readableNotify(ctx, formatReplayRecord(record)), "info");
+  emitReport(pi, ctx, record, []);
   // Viewing a standalone report's output clears it from the pending indicator
   // and primes it as the target for a no-arg `enter`.
   if (record.standalone) {
@@ -205,7 +362,8 @@ async function handleReplay(
 async function handleReview(
   ctx: any,
   storage: CronStorage,
-  refresh: (ctx: any) => void
+  refresh: (ctx: any) => void,
+  pi: ExtensionAPI
 ): Promise<void> {
   const reports = storage.getUnacknowledgedReports();
   if (reports.length === 0) {
@@ -216,8 +374,6 @@ async function handleReview(
   storage.acknowledgeRun(record.id);
   storage.setLastReplayedReportId(record.id);
   refresh(ctx);
-  // Single notification: pi's notify is a single-slot transient, so the report
-  // body and the navigation hint must be combined or the hint clobbers the body.
   const remaining = reports.length - 1;
   const enterHint = record.sessionFilePath
     ? "/schedule-prompt enter to open this report's session"
@@ -229,7 +385,10 @@ async function handleReview(
     navLines.push("That was the last report awaiting review.");
   }
   if (enterHint) navLines.push(enterHint);
-  ctx.ui.notify(readableNotify(ctx, `${formatReplayRecord(record)}\n\n${navLines.join("\n")}`), "info");
+  // Renders the report as a themed transcript message when supported; the notify
+  // fallback (RPC/print modes) combines body + nav into one slot since pi's
+  // notify is a single-slot transient that would otherwise clobber the body.
+  emitReport(pi, ctx, record, navLines);
 }
 
 /** Format the list of standalone reports awaiting review for `/schedule-prompt reports`. */
@@ -580,6 +739,15 @@ export default async function (pi: ExtensionAPI) {
     return container;
   });
 
+  // Renders a standalone report (via /schedule-prompt review|replay) into the
+  // transcript as a themed transcript: markdown prose, italic thinking, and
+  // compact tool rows — reusing pi's own Markdown renderer + theme.
+  pi.registerMessageRenderer("scheduled_report", (message, _options, theme) => {
+    const details = message.details as ReportDetails | undefined;
+    if (!details) return new Text("", 0, 0);
+    return buildReportComponent(details, theme);
+  });
+
   // Register the tool once with getter functions.
   // Lazy-init storage/scheduler so the tool works in --mode rpc where session_start never fires.
   const getStorage = () => {
@@ -695,7 +863,7 @@ export default async function (pi: ExtensionAPI) {
       }
       if (trimmed === "replay" || trimmed.startsWith("replay ")) {
         const subArg = trimmed.slice("replay".length).trim();
-        await handleReplay(subArg, ctx, getStorage(), refreshReportIndicator);
+        await handleReplay(subArg, ctx, getStorage(), refreshReportIndicator, pi);
         return;
       }
       if (trimmed === "reports") {
@@ -704,7 +872,7 @@ export default async function (pi: ExtensionAPI) {
       }
       if (trimmed === "review" || trimmed.startsWith("review ")) {
         // `review` walks the unread queue; any trailing arg is ignored.
-        await handleReview(ctx, getStorage(), refreshReportIndicator);
+        await handleReview(ctx, getStorage(), refreshReportIndicator, pi);
         return;
       }
       if (trimmed === "enter" || trimmed.startsWith("enter ")) {
@@ -740,7 +908,7 @@ export default async function (pi: ExtensionAPI) {
       if (!action) return;
 
       if (action === "Review Next Report") {
-        await handleReview(ctx, getStorage(), refreshReportIndicator);
+        await handleReview(ctx, getStorage(), refreshReportIndicator, pi);
         return;
       }
       if (action === "View Reports") {

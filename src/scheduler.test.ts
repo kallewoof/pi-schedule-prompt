@@ -10,6 +10,9 @@ import {
   getDedicatedActivity,
   promoteSessionToResumable,
   renderMessages,
+  messagesToBlocks,
+  renderBlocksToText,
+  capBlocks,
   __resetSubprocessStateForTests,
 } from "./scheduler.js";
 import type { CronJob, RunRecord } from "./types.js";
@@ -2255,6 +2258,32 @@ describe("formatDedicatedRunOutput: captures the session id from the header", ()
     const { sessionId } = formatDedicatedRunOutput(jsonl, "", 0, false, 1);
     expect(sessionId).toBeNull();
   });
+
+  it("derives structured blocks from the agent_end messages snapshot", () => {
+    const jsonl = [
+      JSON.stringify({ type: "session", id: "s1", timestamp: "t", cwd: "/w" }),
+      JSON.stringify({
+        type: "agent_end",
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "planning" },
+              { type: "text", text: "# Heading\n**bold**" },
+              { type: "toolCall", id: "t1", name: "write", arguments: { path: "a.md" } },
+            ],
+          },
+          { role: "toolResult", toolName: "write", content: [{ type: "text", text: "wrote 5 bytes" }], isError: false },
+          { role: "assistant", content: [{ type: "text", text: "done" }] },
+        ],
+      }),
+    ].join("\n");
+    const { blocks } = formatDedicatedRunOutput(jsonl, "", 0, false, 1);
+    expect(blocks.map((b) => b.kind)).toEqual(["thinking", "assistant", "toolCall", "toolResult", "assistant"]);
+    // Markdown source is preserved verbatim in the block (rendered at review time).
+    expect((blocks[1] as { text: string }).text).toContain("**bold**");
+    expect(blocks.find((b) => b.kind === "toolCall")).toMatchObject({ name: "write" });
+  });
 });
 
 // ---- formatDedicatedRunOutput: Bug 2 (always-have-something-to-show) ----
@@ -2673,6 +2702,65 @@ describe("renderMessages includes thinking + tool calls + tool results", () => {
     ];
     const out = renderMessages(messages);
     expect(out).toContain("[result: Bash (error)]");
+  });
+});
+
+describe("messagesToBlocks / renderBlocksToText", () => {
+  const messages = [
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "thought" },
+        { type: "text", text: "intro **bold**" },
+        { type: "toolCall", id: "t1", name: "Read", arguments: { path: "/x" } },
+      ],
+    },
+    {
+      role: "toolResult",
+      toolCallId: "t1",
+      toolName: "Read",
+      content: [{ type: "text", text: "data" }],
+      isError: false,
+    },
+    { role: "assistant", content: [{ type: "text", text: "final" }] },
+  ];
+
+  it("produces one block per logical piece, tagged by kind", () => {
+    const blocks = messagesToBlocks(messages);
+    expect(blocks.map((b) => b.kind)).toEqual([
+      "thinking",
+      "assistant",
+      "toolCall",
+      "toolResult",
+      "assistant",
+    ]);
+    const toolCall = blocks.find((b) => b.kind === "toolCall");
+    expect(toolCall).toMatchObject({ name: "Read" });
+    expect((toolCall as { args: string }).args).toContain("/x");
+    const result = blocks.find((b) => b.kind === "toolResult");
+    expect(result).toMatchObject({ name: "Read", isError: false, text: "data" });
+  });
+
+  it("round-trips to the exact legacy renderMessages string", () => {
+    expect(renderBlocksToText(messagesToBlocks(messages))).toBe(renderMessages(messages));
+  });
+
+  it("capBlocks bounds serialized size and appends a truncation marker", () => {
+    const big = [
+      { kind: "assistant" as const, text: "a".repeat(100) },
+      { kind: "assistant" as const, text: "b".repeat(100) },
+      { kind: "assistant" as const, text: "c".repeat(100) },
+    ];
+    const capped = capBlocks(big, 150);
+    // First block fits (100 <= 150); second would overflow (100+100 > 150) → marker.
+    expect(capped).toHaveLength(2);
+    expect(capped[0].kind).toBe("assistant");
+    expect((capped[1] as { text: string }).text).toBe("[output truncated]");
+  });
+
+  it("capBlocks keeps everything when under budget", () => {
+    const blocks = messagesToBlocks(messages);
+    expect(capBlocks(blocks, 64 * 1024)).toEqual(blocks);
   });
 });
 

@@ -59,6 +59,20 @@ export interface CronJob {
 }
 
 /**
+ * A single structured block of a run's rendered output. Derived from the run's
+ * message array at capture time and persisted alongside the flat `output`
+ * string, so `/schedule-prompt review`/`replay` can re-render the transcript as
+ * themed components (markdown prose, italic thinking, compact tool rows) instead
+ * of dumping the pre-flattened text. The flat `output` remains the source of
+ * truth for RPC/plain modes, failure-hint detection, and older stored records.
+ */
+export type RunOutputBlock =
+  | { kind: "user" | "assistant" | "thinking"; text: string }
+  /** args = truncated one-line JSON of the tool call arguments */
+  | { kind: "toolCall"; name: string; args: string }
+  | { kind: "toolResult"; name: string; isError: boolean; text: string };
+
+/**
  * Record of a single scheduled job run, persisted for /schedule-prompt replay
  */
 export interface RunRecord {
@@ -75,6 +89,13 @@ export interface RunRecord {
   endTime: string;
   /** Extracted assistant text from the turn */
   output: string;
+  /**
+   * Structured form of `output` for themed re-rendering in review/replay.
+   * Optional: absent on records written before this field existed and on
+   * command-mode (shell) runs, which have no agent messages — both fall back to
+   * rendering the flat `output` string.
+   */
+  blocks?: RunOutputBlock[];
   status: "success" | "error";
   /** True when this run came from a `standalone` job and should surface as a report. */
   standalone?: boolean;

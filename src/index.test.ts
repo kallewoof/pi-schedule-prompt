@@ -9,6 +9,8 @@ vi.mock("./scheduler.js", async (importOriginal) => {
 });
 
 import {
+  buildReportComponent,
+  buildReportDetails,
   cleanupSession,
   formatPsOutput,
   formatReplayRecord,
@@ -18,6 +20,7 @@ import {
   resolveRetryTarget,
 } from "./index.js";
 import { promoteSessionToResumable } from "./scheduler.js";
+import { initTheme } from "@mariozechner/pi-coding-agent";
 import type { CronJob, RunRecord, SessionShutdownReason } from "./types.js";
 
 function makeJob(overrides: Partial<CronJob> = {}): CronJob {
@@ -303,6 +306,61 @@ describe("formatReplayRecord", () => {
   it("substitutes a placeholder when output is empty", () => {
     const record = makeRun({ output: "" });
     expect(formatReplayRecord(record)).toContain("(no output captured)");
+  });
+});
+
+describe("buildReportDetails / buildReportComponent", () => {
+  // The block fallback path renders markdown via getMarkdownTheme(), which reads
+  // the global theme — initialize it so bold/code tokens don't throw.
+  beforeEach(() => {
+    initTheme();
+  });
+
+  // Minimal theme stub: fg is identity so we can assert on rendered strings.
+  const theme = {
+    fg: (_color: string, text: string) => text,
+    italic: (text: string) => text,
+  };
+
+  it("carries the structured blocks into the details payload", () => {
+    const record = makeRun({
+      jobName: "News",
+      blocks: [
+        { kind: "assistant", text: "# Report" },
+        { kind: "thinking", text: "hmm" },
+        { kind: "toolCall", name: "write", args: '{"path":"a"}' },
+        { kind: "toolResult", name: "write", isError: false, text: "ok" },
+      ],
+    });
+    const details = buildReportDetails(record, ["nav line"]);
+    expect(details.jobName).toBe("News");
+    expect(details.blocks).toHaveLength(4);
+    expect(details.navLines).toEqual(["nav line"]);
+  });
+
+  it("renders blocks through the themed component tree", () => {
+    const record = makeRun({
+      jobName: "News",
+      status: "success",
+      blocks: [
+        { kind: "assistant", text: "hello world" },
+        { kind: "toolCall", name: "write", args: '{"path":"a"}' },
+        { kind: "toolResult", name: "write", isError: false, text: "wrote it" },
+      ],
+    });
+    const component = buildReportComponent(buildReportDetails(record, []), theme);
+    const rendered = component.render(80).join("\n");
+    expect(rendered).toContain("News");
+    expect(rendered).toContain("hello world");
+    expect(rendered).toContain("⚙ write");
+    expect(rendered).toContain("wrote it");
+  });
+
+  it("falls back to markdown-rendering the flat output when blocks are absent", () => {
+    const record = makeRun({ output: "just **text**", blocks: undefined });
+    const component = buildReportComponent(buildReportDetails(record, []), theme);
+    const rendered = component.render(80).join("\n");
+    expect(rendered).toContain("text");
   });
 });
 

@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { Cron } from "croner";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import type { CronJob, CronChangeEvent, RunRecord, SessionShutdownReason } from "./types.js";
+import type { CronJob, CronChangeEvent, RunOutputBlock, RunRecord, SessionShutdownReason } from "./types.js";
 import type { CronStorage } from "./storage.js";
 
 const GUARANTEED_RETRY_DELAY_MS = 10 * 60 * 1000;
@@ -1592,6 +1592,7 @@ export class CronScheduler {
 
     let status: "success" | "error" = "success";
     let output = "";
+    let blocks: RunOutputBlock[] | undefined;
     let sessionFilePath: string | undefined;
     let tailSnippet: string | undefined;
     const startMs = Date.now();
@@ -1612,6 +1613,7 @@ export class CronScheduler {
         result.stdout, result.stderr, result.code, result.killed, durationS, result.truncated ?? false
       );
       output = formatted.output;
+      blocks = formatted.blocks;
       tailSnippet = formatted.tailSnippet;
       // Capture the subprocess session file so a `standalone` run can be entered
       // for follow-ups later. Cheap and harmless for plain dedicated runs too.
@@ -1640,6 +1642,7 @@ export class CronScheduler {
     const runId = this.captureRunRecordFromOutput(job, output, status, startTime, {
       standalone: job.standalone ?? false,
       sessionFilePath,
+      blocks,
     });
 
     if (job.type === "once") {
@@ -1901,7 +1904,7 @@ export class CronScheduler {
     output: string,
     status: "success" | "error",
     startTime: string | null,
-    extra?: { standalone?: boolean; sessionFilePath?: string }
+    extra?: { standalone?: boolean; sessionFilePath?: string; blocks?: RunOutputBlock[] }
   ): string {
     const endTime = new Date().toISOString();
     return this.storage.addRunRecord({
@@ -1913,6 +1916,7 @@ export class CronScheduler {
       startTime: startTime ?? endTime,
       endTime,
       output,
+      blocks: extra?.blocks,
       status,
       standalone: extra?.standalone ?? false,
       sessionFilePath: extra?.sessionFilePath,
@@ -1926,6 +1930,7 @@ export class CronScheduler {
     startTime: string | null
   ): void {
     const endTime = new Date().toISOString();
+    const blocks = this.extractTurnBlocks(messages, job.prompt);
     const record: Omit<RunRecord, "id"> = {
       jobId: job.id,
       jobName: job.name,
@@ -1934,13 +1939,14 @@ export class CronScheduler {
       jobType: job.type,
       startTime: startTime ?? endTime,
       endTime,
-      output: this.extractTurnOutput(messages, job.prompt),
+      output: renderBlocksToText(blocks),
+      blocks: capBlocks(blocks, 64 * 1024),
       status,
     };
     this.storage.addRunRecord(record);
   }
 
-  private extractTurnOutput(messages: readonly unknown[], jobPrompt: string): string {
+  private extractTurnBlocks(messages: readonly unknown[], jobPrompt: string): RunOutputBlock[] {
     const msgs = messages as Array<Record<string, unknown>>;
     // Find the last user message containing our scheduled prompt (identifies turn start)
     let turnStartIdx = -1;
@@ -1965,7 +1971,7 @@ export class CronScheduler {
     // Render every message after the turn start: thinking, text, tool calls, tool results.
     const startIdx = turnStartIdx >= 0 ? turnStartIdx + 1 : 0;
     const slice = msgs.slice(startIdx);
-    return renderMessages(slice);
+    return messagesToBlocks(slice);
   }
 
   private processNextDeferred(): void {
@@ -2103,7 +2109,7 @@ export function formatDedicatedRunOutput(
   killed: boolean,
   durationS: number,
   truncated = false
-): { output: string; hasAgentEnd: boolean; sessionId: string | null; tailSnippet: string } {
+): { output: string; blocks: RunOutputBlock[]; hasAgentEnd: boolean; sessionId: string | null; tailSnippet: string } {
   const header = `[exit=${code} killed=${killed} duration=${durationS}s]` + (truncated ? " [truncated=true]" : "");
   const events: Array<Record<string, unknown>> = [];
   let hasAgentEnd = false;
@@ -2181,8 +2187,10 @@ export function formatDedicatedRunOutput(
     if (closedMessages.length > 0) messagesToRender = closedMessages;
   }
 
+  let blocks: RunOutputBlock[] = [];
   if (messagesToRender && messagesToRender.length > 0) {
-    const rendered = renderMessages(messagesToRender);
+    blocks = messagesToBlocks(messagesToRender);
+    const rendered = renderBlocksToText(blocks);
     if (rendered) sections.push(rendered);
   } else if (stdout.trim().length > 0 && events.length === 0) {
     // No JSON parsed at all — store raw stdout (legacy `pi -p` mode or unexpected output).
@@ -2205,7 +2213,7 @@ export function formatDedicatedRunOutput(
     const head = output.slice(0, MAX_OUTPUT_BYTES);
     output = `${head}\n\n[output truncated; full size = ${output.length} bytes]`;
   }
-  return { output, hasAgentEnd, sessionId, tailSnippet };
+  return { output, blocks: capBlocks(blocks, MAX_OUTPUT_BYTES), hasAgentEnd, sessionId, tailSnippet };
 }
 
 /**
@@ -2305,25 +2313,30 @@ export function detectFailureHint(output: string, tailSnippet?: string): string 
 }
 
 /**
- * Render a flat message array into a human-readable transcript.
- * Used by both `formatDedicatedRunOutput` and the main-session capture path.
+ * Convert a flat message array into structured output blocks. This is the core
+ * of the transcript renderer: it preserves the role/kind of each piece so that
+ * review/replay can re-render them as themed components. `renderBlocksToText`
+ * flattens the result back into the legacy bracket-labeled string, and
+ * `renderMessages` composes the two for backward-compatible callers.
  */
-export function renderMessages(messages: ReadonlyArray<Record<string, unknown>>): string {
-  const parts: string[] = [];
+export function messagesToBlocks(
+  messages: ReadonlyArray<Record<string, unknown>>
+): RunOutputBlock[] {
+  const blocks: RunOutputBlock[] = [];
   for (const m of messages) {
     const role = m["role"];
     if (role === "user") {
       const text = stringifyContent(m["content"]);
-      if (text) parts.push(`[user]\n${text}`);
+      if (text) blocks.push({ kind: "user", text });
     } else if (role === "assistant") {
       const content = m["content"];
       if (Array.isArray(content)) {
         for (const block of content as Array<Record<string, unknown>>) {
           const bt = block["type"];
           if (bt === "text" && typeof block["text"] === "string" && (block["text"] as string).trim()) {
-            parts.push(`[assistant]\n${(block["text"] as string).trim()}`);
+            blocks.push({ kind: "assistant", text: (block["text"] as string).trim() });
           } else if (bt === "thinking" && typeof block["thinking"] === "string" && (block["thinking"] as string).trim()) {
-            parts.push(`[thinking]\n${(block["thinking"] as string).trim()}`);
+            blocks.push({ kind: "thinking", text: (block["thinking"] as string).trim() });
           } else if (bt === "toolCall") {
             const name = block["name"] as string | undefined;
             const args = block["arguments"];
@@ -2335,21 +2348,80 @@ export function renderMessages(messages: ReadonlyArray<Record<string, unknown>>)
                 return String(args);
               }
             })();
-            parts.push(`[tool: ${name ?? "?"}] ${argsText}`);
+            blocks.push({ kind: "toolCall", name: name ?? "?", args: argsText });
           }
         }
       } else if (typeof content === "string" && content.trim()) {
-        parts.push(`[assistant]\n${content.trim()}`);
+        blocks.push({ kind: "assistant", text: content.trim() });
       }
     } else if (role === "toolResult") {
       const name = m["toolName"] as string | undefined;
       const text = stringifyContent(m["content"]);
       const isError = m["isError"] === true;
       const truncated = text.length > 1000 ? text.slice(0, 1000) + "…" : text;
-      parts.push(`[result: ${name ?? "?"}${isError ? " (error)" : ""}]\n${truncated}`);
+      blocks.push({ kind: "toolResult", name: name ?? "?", isError, text: truncated });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Flatten structured blocks into the legacy human-readable transcript string
+ * (`[assistant]`/`[thinking]`/`[tool: …]`/`[result: …]`). Kept byte-identical to
+ * the previous `renderMessages` output so notifications, failure-hint detection,
+ * and existing tests are unaffected.
+ */
+export function renderBlocksToText(blocks: ReadonlyArray<RunOutputBlock>): string {
+  const parts: string[] = [];
+  for (const b of blocks) {
+    switch (b.kind) {
+      case "user":
+        parts.push(`[user]\n${b.text}`);
+        break;
+      case "assistant":
+        parts.push(`[assistant]\n${b.text}`);
+        break;
+      case "thinking":
+        parts.push(`[thinking]\n${b.text}`);
+        break;
+      case "toolCall":
+        parts.push(`[tool: ${b.name}] ${b.args}`);
+        break;
+      case "toolResult":
+        parts.push(`[result: ${b.name}${b.isError ? " (error)" : ""}]\n${b.text}`);
+        break;
     }
   }
   return parts.join("\n\n");
+}
+
+/**
+ * Bound the serialized size of a block array, mirroring the 64 KB cap applied to
+ * the flat `output` string. Keeps the head (earliest blocks) and appends a
+ * marker block when the tail is dropped, so persisted storage stays bounded even
+ * for runaway agents that emit multi-MB thinking traces.
+ */
+export function capBlocks(blocks: ReadonlyArray<RunOutputBlock>, maxBytes: number): RunOutputBlock[] {
+  const kept: RunOutputBlock[] = [];
+  let used = 0;
+  for (const b of blocks) {
+    const size = b.kind === "toolCall" ? b.name.length + b.args.length : b.text.length;
+    if (used + size > maxBytes) {
+      kept.push({ kind: "assistant", text: "[output truncated]" });
+      break;
+    }
+    used += size;
+    kept.push(b);
+  }
+  return kept;
+}
+
+/**
+ * Render a flat message array into a human-readable transcript.
+ * Used by both `formatDedicatedRunOutput` and the main-session capture path.
+ */
+export function renderMessages(messages: ReadonlyArray<Record<string, unknown>>): string {
+  return renderBlocksToText(messagesToBlocks(messages));
 }
 
 function stringifyContent(content: unknown): string {
