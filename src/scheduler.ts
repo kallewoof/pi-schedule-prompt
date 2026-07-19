@@ -2323,8 +2323,11 @@ export function detectFailureHint(output: string, tailSnippet?: string): string 
     if (/\[truncated=true\]/.test(output)) {
       return (
         `subprocess produced more than the ${SUBPROCESS_MAX_OUTPUT_MB}MB output cap and was killed — ` +
-        `almost certainly a runaway/looping subprocess (e.g. a repeated tool call or duplicated thinking ` +
-        `deltas), not a time-based timeout.${tailSection}`
+        `not a time-based timeout. This can happen either from a genuine repeating loop, or (more ` +
+        `commonly) from a single large tool-call argument (e.g. rewriting a big file): pi's JSON ` +
+        `streaming protocol re-sends the full growing snapshot on every token, so even a healthy, ` +
+        `non-looping run can trip this cap on one big edit. Check the tail below: repeated near-identical ` +
+        `content points to a loop; a single large argument cut off mid-stream points to the snapshot-resend case.${tailSection}`
       );
     }
 
