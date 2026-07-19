@@ -721,7 +721,7 @@ export class CronScheduler {
         }
       }
 
-      this.processNextDeferred();
+      this.advanceAfterTurn();
       return;
     }
 
@@ -729,7 +729,7 @@ export class CronScheduler {
     // A user-initiated turn's agent_end must not accidentally confirm a job whose prompt
     // the model hasn't actually processed yet.
     if (!wasScheduledTurn) {
-      this.processNextDeferred();
+      this.advanceAfterTurn();
       return;
     }
 
@@ -741,13 +741,13 @@ export class CronScheduler {
         const job = this.storage.getJob(turnJobId);
         if (job) this.captureRunRecord(job, messages, "success", turnStartTime);
       }
-      this.processNextDeferred();
+      this.advanceAfterTurn();
       return;
     }
 
     const job = this.storage.getJob(jobId);
     if (!job || !job.enabled || !job.guaranteed) {
-      this.processNextDeferred();
+      this.advanceAfterTurn();
       return;
     }
 
@@ -756,7 +756,7 @@ export class CronScheduler {
     if (!modelFailed) {
       this.captureRunRecord(job, messages, "success", turnStartTime);
       this.confirmJobSuccess(job);
-      this.processNextDeferred();
+      this.advanceAfterTurn();
       return;
     }
 
@@ -764,7 +764,7 @@ export class CronScheduler {
     this.storage.updateJob(jobId, { lastStatus: "error" });
     this.emitChange({ type: "error", jobId, error: "Model error (retrying in 10m)" });
     this.scheduleRetryTimer(jobId);
-    this.processNextDeferred();
+    this.advanceAfterTurn();
   }
 
   /**
@@ -1079,7 +1079,11 @@ export class CronScheduler {
     if (inFlight.has(job.id)) return "skipped";
     if (subprocessQueue.some((e) => e.jobId === job.id)) return "queued";
 
-    if (isSubprocessSlotBusy()) {
+    // Queue if another subprocess holds the slot, OR if this scheduler is mid a
+    // scheduled main-session send/retry: the two scheduled domains are mutually
+    // exclusive, so a subprocess must not launch alongside a scheduled prompt in
+    // the live agent. Drained by drainSubprocessQueue once the main turn settles.
+    if (isSubprocessSlotBusy() || this.sending || this.retrying) {
       subprocessQueue.push({ kind, jobId: job.id });
       this.emitChange({ type: "fire", job });
       return "queued";
@@ -1105,8 +1109,13 @@ export class CronScheduler {
     while (!isSubprocessSlotBusy()) {
       const sched = activeScheduler;
       if (!sched) return;
+      // Mutual exclusion with scheduled main-session sends: don't launch a
+      // subprocess while the active scheduler is sending/retrying a scheduled
+      // prompt into the live agent. The queue is drained again when that turn
+      // settles (processTurnEnd → advanceAfterTurn).
+      if (sched.sending || sched.retrying) break;
       const next = subprocessQueue.shift();
-      if (!next) return;
+      if (!next) break;
       const fresh = sched.storage.getJob(next.jobId);
       if (!fresh || !fresh.enabled) continue;
       if (next.kind === "dedicated") {
@@ -1114,6 +1123,12 @@ export class CronScheduler {
       } else {
         void sched.executeCommandJob(fresh);
       }
+    }
+    // Nothing launched and the slot is now free (queue empty or blocked only by a
+    // main send that has since settled): wake the main-session deferred queue, in
+    // case a scheduled send was waiting purely because a subprocess was running.
+    if (!isSubprocessSlotBusy() && activeScheduler) {
+      activeScheduler.recoverDeferredIfIdle();
     }
   }
 
@@ -1220,8 +1235,11 @@ export class CronScheduler {
     // ExtensionAPI wrapper). pi.isIdle() (=!isStreaming) is the authoritative signal
     // and stays true for the whole multi-tool task. piReportsIdle() returns
     // undefined on runtimes without isIdle, so legacy behaviour is preserved.
-    if (this.agentRunning || this.retrying || this.sending || this.piReportsIdle() === false) {
-      // Block new sends while the agent is active or a send/retry is in-flight.
+    if (this.agentRunning || this.retrying || this.sending || this.piReportsIdle() === false || isSubprocessSlotBusy()) {
+      // Block new sends while the agent is active or a send/retry is in-flight, or
+      // while a dedicated/command subprocess is running — scheduled main-session
+      // sends and subprocess jobs are mutually exclusive (only one scheduled job
+      // runs at a time). Drained when the subprocess finishes (drainSubprocessQueue).
       if (!this.deferredActions.some((a) => a.type === "send" && a.job.id === job.id)) {
         this.deferredActions.push({ type: "send", job });
       }
@@ -1251,8 +1269,10 @@ export class CronScheduler {
     // Final guard after leadership wait: if the agent started (or pi reports it is
     // streaming) while we waited, defer instead of racing against isStreaming and
     // producing an error. The piReportsIdle() re-check here closes the window
-    // between the gate check in executeJobIfLeader and this actual send.
-    if (this.agentRunning || this.piReportsIdle() === false) {
+    // between the gate check in executeJobIfLeader and this actual send. Also
+    // re-defer if a subprocess launched during the leadership wait — scheduled
+    // main-session sends never overlap a running subprocess.
+    if (this.agentRunning || this.piReportsIdle() === false || isSubprocessSlotBusy()) {
       this.sending = false;
       if (!this.deferredActions.some((a) => a.type === "send" && a.job.id === job.id)) {
         this.deferredActions.unshift({ type: "send", job });
@@ -1407,7 +1427,7 @@ export class CronScheduler {
       // flags can be stale-clear when agent_start/end are missed in
       // RPC/multi-context mode, so without the piReportsIdle() check a retry would
       // fire retryLastTurn()/sendUserMessage() into a busy agent.
-      if (this.agentRunning || this.retrying || this.sending || this.piReportsIdle() === false) {
+      if (this.agentRunning || this.retrying || this.sending || this.piReportsIdle() === false || isSubprocessSlotBusy()) {
         const current = this.storage.getJob(jobId);
         if (current && current.enabled && current.guaranteed) {
           if (!this.deferredActions.some((a) => a.type === "retry" && a.jobId === jobId)) {
@@ -1443,8 +1463,9 @@ export class CronScheduler {
     // or pi authoritatively reports it is streaming, re-defer rather than firing
     // retryLastTurn()/sendUserMessage() into a busy agent. Closes the window
     // between the drain decision and this actual send. (Subprocess retries above
-    // are host-serialized separately and intentionally bypass this.)
-    if (this.agentRunning || this.sending || this.retrying || this.piReportsIdle() === false) {
+    // are host-serialized separately and intentionally bypass this.) Also re-defer
+    // while a subprocess is running so a main-session retry never overlaps it.
+    if (this.agentRunning || this.sending || this.retrying || this.piReportsIdle() === false || isSubprocessSlotBusy()) {
       if (!this.deferredActions.some((a) => a.type === "retry" && a.jobId === jobId)) {
         this.deferredActions.push({ type: "retry", jobId });
       }
@@ -1972,6 +1993,20 @@ export class CronScheduler {
     const startIdx = turnStartIdx >= 0 ? turnStartIdx + 1 : 0;
     const slice = msgs.slice(startIdx);
     return messagesToBlocks(slice);
+  }
+
+  /**
+   * Advance after a scheduled main-session turn has settled. Drains the main
+   * deferred queue AND the subprocess queue, because a dedicated/command job may
+   * have been waiting purely on this turn (the two scheduled domains are mutually
+   * exclusive). Must be called only after `retrying` is resolved, so a subprocess
+   * never launches while a retry is still marked in-flight. Mutual exclusion means
+   * only one of the two actually launches; on a same-tick tie the subprocess wins
+   * synchronously and the main send re-defers one macrotask later.
+   */
+  private advanceAfterTurn(): void {
+    this.processNextDeferred();
+    this.drainSubprocessQueue();
   }
 
   private processNextDeferred(): void {

@@ -8,6 +8,7 @@ import {
   detectFailureHint,
   formatDedicatedRunOutput,
   getDedicatedActivity,
+  getQueuedSubprocessJobIds,
   promoteSessionToResumable,
   renderMessages,
   messagesToBlocks,
@@ -3723,5 +3724,137 @@ describe("start() stops the previous scheduler instance (no per-leak double-fire
     expect(piA.sendUserMessage).not.toHaveBeenCalled();
 
     schedulerB.stop();
+  });
+});
+
+// ---- Cross-domain serialization: scheduled main-session sends and dedicated/
+// command subprocesses must never run concurrently (only one scheduled job at a
+// time). They live in two independent gates (the in-process busy gate vs. the
+// module-scope subprocess slot); these tests exercise the interlock between them.
+describe("scheduled main-session sends and subprocess jobs are mutually exclusive", () => {
+  const PROMPT_PREFIX = `This is an automated scheduled prompt. Interpret and execute the following directly — phrases like "remind me" mean perform the action now, not schedule another reminder:\n\n`;
+  const okPayload = {
+    stdout: JSON.stringify({
+      type: "agent_end",
+      messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+    }),
+    stderr: "",
+    code: 0,
+    killed: false,
+  };
+
+  it("defers a normal (main-session) job while a dedicated subprocess is in flight, then fires it once the subprocess finishes", async () => {
+    const dedicated = makeJob({ id: "ded", dedicatedContext: true, prompt: "background work" });
+    const normal = makeJob({ id: "main", prompt: "main task" });
+    const storage = makeMockStorage([dedicated, normal]);
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => true) };
+
+    // Dedicated subprocess hangs so it stays in flight.
+    let resolveDed!: (value: any) => void;
+    (pi.exec as any).mockImplementation(() => new Promise((r) => { resolveDed = r; }));
+
+    const scheduler = makeScheduler(storage, pi as any);
+
+    // Start the dedicated subprocess — it holds the slot.
+    await (scheduler as any).executeJobIfLeader(dedicated);
+    await Promise.resolve();
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+
+    // The normal job fires while the subprocess runs — it must defer, not send.
+    await (scheduler as any).executeJobIfLeader(normal);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect((scheduler as any).deferredActions).toHaveLength(1);
+
+    // Subprocess finishes → its drain wakes the deferred main-session send.
+    resolveDed(okPayload);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(pi.sendUserMessage).toHaveBeenLastCalledWith(`${PROMPT_PREFIX}main task`, { deliverAs: "followUp" });
+  });
+
+  it("queues a dedicated job while a scheduled main-session send is active, then launches it once the turn settles", async () => {
+    const normal = makeJob({ id: "main", prompt: "main task" });
+    const dedicated = makeJob({ id: "ded", dedicatedContext: true, prompt: "background work" });
+    const storage = makeMockStorage([normal, dedicated]);
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => true) };
+    (pi.exec as any).mockResolvedValue(okPayload);
+
+    const scheduler = makeScheduler(storage, pi as any);
+
+    // Main-session send goes out; sending stays true until agent_settled.
+    await (scheduler as any).executeJobIfLeader(normal);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect((scheduler as any).sending).toBe(true);
+
+    // A dedicated job fires mid scheduled send — it must queue, not spawn.
+    await (scheduler as any).executeJobIfLeader(dedicated);
+    expect(pi.exec).not.toHaveBeenCalled();
+    expect(getQueuedSubprocessJobIds()).toContain("ded");
+
+    // The main turn settles → the queued subprocess drains.
+    scheduler.notifyAgentSettled();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+  });
+
+  it("interleaves a subprocess between two main-session sends without deadlock (both wakeup directions)", async () => {
+    const mainA = makeJob({ id: "a", prompt: "task A" });
+    const dedicated = makeJob({ id: "ded", dedicatedContext: true, prompt: "background" });
+    const mainB = makeJob({ id: "b", prompt: "task B" });
+    const storage = makeMockStorage([mainA, dedicated, mainB]);
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => true) };
+
+    let resolveDed!: (value: any) => void;
+    (pi.exec as any).mockImplementation(() => new Promise((r) => { resolveDed = r; }));
+
+    const scheduler = makeScheduler(storage, pi as any);
+
+    // A goes out as a main-session send (sending=true).
+    await (scheduler as any).executeJobIfLeader(mainA);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+
+    // Dedicated fires (queues behind A) and B fires (defers behind A).
+    await (scheduler as any).executeJobIfLeader(dedicated);
+    await (scheduler as any).executeJobIfLeader(mainB);
+    expect(pi.exec).not.toHaveBeenCalled();
+    expect(getQueuedSubprocessJobIds()).toContain("ded");
+    expect((scheduler as any).deferredActions).toHaveLength(1);
+
+    // A settles → subprocess drains first (synchronous), so B stays deferred (one at a time).
+    scheduler.notifyAgentSettled();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1); // B did NOT run alongside the subprocess
+
+    // Subprocess finishes → its drain wakes B.
+    resolveDed(okPayload);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(2);
+    expect(pi.sendUserMessage).toHaveBeenLastCalledWith(`${PROMPT_PREFIX}task B`, { deliverAs: "followUp" });
+  });
+
+  it("still launches a dedicated subprocess during a user (non-scheduled) turn", async () => {
+    // Regression: the mutual exclusion is scheduled-vs-scheduled only. A dedicated
+    // job must NOT be blocked by an interactive user turn (sending=false).
+    const dedicated = makeJob({ id: "ded", dedicatedContext: true, prompt: "background work" });
+    const storage = makeMockStorage([dedicated]);
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => false) };
+    (pi.exec as any).mockResolvedValue(okPayload);
+
+    const scheduler = makeScheduler(storage, pi as any);
+
+    // A user-initiated turn is in progress: agentRunning=true, sending=false.
+    scheduler.notifyAgentStart();
+    expect((scheduler as any).sending).toBe(false);
+    expect((scheduler as any).currentTurnIsScheduled).toBe(false);
+
+    // Dedicated job fires — it should launch immediately despite the live user turn.
+    await (scheduler as any).executeJobIfLeader(dedicated);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    expect(pi.exec).toHaveBeenCalledTimes(1);
   });
 });
