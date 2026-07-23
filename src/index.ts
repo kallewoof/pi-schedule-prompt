@@ -194,6 +194,43 @@ export interface ReportDetails {
 }
 
 /**
+ * Produce a concise, human-readable explanation for why a run's transcript ends
+ * abruptly, derived from the `[exit=… killed=… duration=…s] [truncated=true]`
+ * diagnostic header that `formatDedicatedRunOutput` prepends to `output`. The
+ * structured `blocks` deliberately omit that header (it isn't part of the
+ * conversation), so the report renderer would otherwise show a killed run just
+ * stopping mid-tool with no explanation. Returns a banner string; falls back to
+ * a generic message when the header carries no usable markers.
+ */
+export function summarizeIncompleteRun(output: string | undefined): string {
+  const head = (output ?? "").split("\n", 1)[0] ?? "";
+  const killed = /killed=true/.test(head);
+  const truncated = /\[truncated=true\]/.test(head);
+  const durMatch = head.match(/duration=(\d+)s/);
+  const dur = durMatch ? `${durMatch[1]}s` : null;
+  const exitMatch = head.match(/exit=(\d+)/);
+  const exit = exitMatch ? exitMatch[1] : null;
+  const after = dur ? ` after ${dur}` : "";
+  if (killed && truncated) {
+    return (
+      `This run was terminated${after} because it exceeded the dedicated-subprocess ` +
+      `output cap — not a time-based timeout — so the transcript above stops where it ` +
+      `was cut off and is incomplete. This is commonly a single large edit: pi's JSON ` +
+      `streaming re-sends the whole growing message on every token, so one big tool ` +
+      `argument can trip the cap. Use /schedule-prompt enter to open the session, or ` +
+      `re-run the job.`
+    );
+  }
+  if (killed) {
+    return `This run was terminated${after} before it finished, so the transcript above is incomplete.`;
+  }
+  if (exit && exit !== "0") {
+    return `This run exited with code ${exit}${after}; the transcript above may be incomplete.`;
+  }
+  return `This run ended with an error; the transcript above may be incomplete.`;
+}
+
+/**
  * Build the themed component tree for a report, mirroring how a live session
  * renders assistant text, thinking, and tool activity. `theme` is the live Theme
  * passed to message renderers; `getMarkdownTheme()` supplies the markdown palette
@@ -260,6 +297,18 @@ export function buildReportComponent(details: ReportDetails, theme: any): Contai
     // Older record or command run: no structured blocks — render the flat
     // output string as markdown so it still gets emphasis/code formatting.
     container.addChild(new Markdown(details.output || "(no output captured)", 0, 0, mdTheme, textStyle));
+  }
+
+  // A run that didn't finish cleanly ends its transcript abruptly (often
+  // mid-tool). Surface why here — the diagnostic header lives in `output`, not
+  // in `blocks`, so without this the report would just stop with no explanation.
+  if (details.status !== "success") {
+    container.addChild(new Text("", 0, 0));
+    container.addChild(
+      new Markdown(`⚠ ${summarizeIncompleteRun(details.output)}`, 0, 0, mdTheme, {
+        color: (t: string) => theme.fg("warning", t),
+      })
+    );
   }
 
   container.addChild(new Text(theme.fg("dim", "─".repeat(60)), 0, 0));

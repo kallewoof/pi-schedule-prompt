@@ -11,6 +11,7 @@ vi.mock("./scheduler.js", async (importOriginal) => {
 import {
   buildReportComponent,
   buildReportDetails,
+  summarizeIncompleteRun,
   cleanupSession,
   formatPsOutput,
   formatReplayRecord,
@@ -361,6 +362,57 @@ describe("buildReportDetails / buildReportComponent", () => {
     const component = buildReportComponent(buildReportDetails(record, []), theme);
     const rendered = component.render(80).join("\n");
     expect(rendered).toContain("text");
+  });
+
+  it("appends an incomplete-run banner when a killed run ends mid-tool", () => {
+    const record = makeRun({
+      status: "error",
+      output: "[exit=143 killed=true duration=342s] [truncated=true]\n\n[assistant]\nworking…",
+      blocks: [
+        { kind: "assistant", text: "I will now perform the edits." },
+        { kind: "toolCall", name: "edit", args: '{"edits":[{"newText":"x"}]}' },
+      ],
+    });
+    const rendered = buildReportComponent(buildReportDetails(record, []), theme).render(80).join("\n");
+    expect(rendered).toContain("⚠");
+    expect(rendered).toContain("incomplete");
+    expect(rendered).toContain("output cap");
+  });
+
+  it("does not add a banner for a successful run", () => {
+    const record = makeRun({
+      status: "success",
+      output: "[exit=0 killed=false duration=10s]\n\n[assistant]\ndone",
+      blocks: [{ kind: "assistant", text: "done" }],
+    });
+    const rendered = buildReportComponent(buildReportDetails(record, []), theme).render(80).join("\n");
+    expect(rendered).not.toContain("⚠");
+  });
+});
+
+describe("summarizeIncompleteRun", () => {
+  it("explains an output-cap kill (killed + truncated)", () => {
+    const msg = summarizeIncompleteRun("[exit=143 killed=true duration=342s] [truncated=true]");
+    expect(msg).toContain("output cap");
+    expect(msg).toContain("342s");
+    expect(msg).toContain("incomplete");
+  });
+
+  it("explains a plain kill without the truncation marker", () => {
+    const msg = summarizeIncompleteRun("[exit=143 killed=true duration=100s]");
+    expect(msg).toContain("terminated");
+    expect(msg).toContain("100s");
+    expect(msg).not.toContain("output cap");
+  });
+
+  it("reports a non-zero exit code", () => {
+    const msg = summarizeIncompleteRun("[exit=2 killed=false duration=5s]");
+    expect(msg).toContain("code 2");
+  });
+
+  it("falls back to a generic message with no usable header", () => {
+    expect(summarizeIncompleteRun(undefined)).toContain("error");
+    expect(summarizeIncompleteRun("")).toContain("error");
   });
 });
 
