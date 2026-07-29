@@ -20,11 +20,13 @@ import type { CronJob, RunRecord } from "./types.js";
 
 // ---- mock factories ----
 
-function makeMockStorage(initialJobs: CronJob[] = []) {
+function makeMockStorage(initialJobs: CronJob[] = [], initialRuns: RunRecord[] = []) {
   const store = new Map<string, CronJob>(initialJobs.map((j) => [j.id, { ...j }]));
+  const runHistory: RunRecord[] = initialRuns.map((r) => ({ ...r }));
   let runRecordCounter = 0;
   return {
     _store: store,
+    _runHistory: runHistory,
     getAllJobs: vi.fn(() => [...store.values()]),
     getJob: vi.fn((id: string) => {
       const j = store.get(id);
@@ -45,14 +47,26 @@ function makeMockStorage(initialJobs: CronJob[] = []) {
     }),
     addJob: vi.fn((job: CronJob) => store.set(job.id, { ...job })),
     getPiDir: vi.fn(() => "/tmp/test-pi"),
+    getCwd: vi.fn(() => "/tmp/test-cwd"),
     hasJobWithName: vi.fn(() => false),
     load: vi.fn(() => ({ jobs: [...store.values()], version: 1 })),
     save: vi.fn(),
     getStorePath: vi.fn(() => "/tmp/test-pi/schedule-prompts.json"),
     getWidgetVisible: vi.fn(() => true),
     setWidgetVisible: vi.fn(),
-    getRunHistory: vi.fn(() => []),
-    addRunRecord: vi.fn((_record: Omit<RunRecord, "id">) => `mock-run-${++runRecordCounter}`),
+    getRunHistory: vi.fn(() => [...runHistory]),
+    addRunRecord: vi.fn((record: Omit<RunRecord, "id">) => {
+      const id = `mock-run-${++runRecordCounter}`;
+      runHistory.push({ ...record, id } as RunRecord);
+      return id;
+    }),
+    removeRunRecords: vi.fn((predicate: (r: RunRecord) => boolean) => {
+      const before = runHistory.length;
+      for (let i = runHistory.length - 1; i >= 0; i--) {
+        if (predicate(runHistory[i]!)) runHistory.splice(i, 1);
+      }
+      return before - runHistory.length;
+    }),
   };
 }
 
@@ -62,8 +76,29 @@ function makeMockPi() {
     sendUserMessage: vi.fn(),
     retryLastTurn: vi.fn(),
     exec: vi.fn(async () => ({ stdout: "", stderr: "", code: 0, killed: false })),
-    events: { emit: vi.fn() },
+    events: { emit: vi.fn(), on: vi.fn(() => () => {}) },
   };
+}
+
+/** Verbatim prefix of pi-mono's `ExtensionRuntime.invalidate()` message. */
+const STALE_CTX_MSG =
+  "This extension ctx is stale after session replacement or reload. Do not use a captured pi " +
+  "or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload().";
+
+/**
+ * A `pi` whose session-bound methods throw exactly what pi-mono's `assertActive()`
+ * throws. Note the *synchronous* throw: `assertActive()` runs before the action
+ * body, so a stale `exec` never returns a rejected promise — it throws outright.
+ */
+function makeStalePi() {
+  const pi = makeMockPi();
+  const throwStale = () => {
+    throw new Error(STALE_CTX_MSG);
+  };
+  pi.exec.mockImplementation(throwStale as never);
+  pi.sendMessage.mockImplementation(throwStale as never);
+  pi.sendUserMessage.mockImplementation(throwStale as never);
+  return pi;
 }
 
 function makeJob(overrides: Partial<CronJob> = {}): CronJob {
@@ -83,7 +118,10 @@ function makeJob(overrides: Partial<CronJob> = {}): CronJob {
 const RETRY_MS = 10 * 60 * 1000;
 
 function makeScheduler(storage: ReturnType<typeof makeMockStorage>, pi: ReturnType<typeof makeMockPi>) {
-  return new CronScheduler(storage as any, pi as any);
+  // Subprocess jobs no longer spawn through `pi.exec` (see src/exec.ts), but the
+  // suite's ~70 existing assertions are written against the `pi.exec` spy — so
+  // inject it as the scheduler's exec and they keep meaning what they meant.
+  return new CronScheduler(storage as any, pi as any, pi.exec as any);
 }
 
 async function executeJob(scheduler: CronScheduler, job: CronJob) {
@@ -3044,22 +3082,24 @@ describe("stop({ reason }) preserves dedicated subprocesses across session repla
     expect(getDedicatedActivity().queuedRetries).toHaveLength(0);
   });
 
-  it("stop({ reason: 'new' }) preserves a pending dedicated retry so it fires after the in-flight run completes", async () => {
+  it("stop({ reason: 'new' }) preserves a pending dedicated retry so it fires on the LIVE scheduler", async () => {
     // User scenario: dedicated job A is running. User does /schedule-prompt retry A
-    // (queues a follow-up). User then types /new. The retry intent must survive.
+    // (queues a follow-up). User then types /new. The retry intent must survive —
+    // but it must NOT be re-dispatched by the retired instance, whose `pi` pi-mono
+    // has invalidated. It is parked for whoever is live.
     const job = makeJob({ id: "j", dedicatedContext: true });
     const storage = makeMockStorage([job]);
-    const pi = makeMockPi();
-    const scheduler = makeScheduler(storage, pi);
+    const piA = makeMockPi();
+    const schedulerA = makeScheduler(storage, piA);
 
-    const { resolveExec } = await startHangingDedicatedJob(storage, pi, scheduler, job.id);
+    const { resolveExec } = await startHangingDedicatedJob(storage, piA, schedulerA, job.id);
 
     // Queue a retry while in-flight.
-    const queuedDisposition = await scheduler.runJobNow(job.id);
+    const queuedDisposition = await schedulerA.runJobNow(job.id);
     expect(queuedDisposition).toBe("queued");
-    expect(pi.exec).toHaveBeenCalledTimes(1);
+    expect(piA.exec).toHaveBeenCalledTimes(1);
 
-    (scheduler as any).stop({ reason: "new" });
+    (schedulerA as any).stop({ reason: "new" });
 
     // Resolve the original run.
     resolveExec({
@@ -3076,12 +3116,23 @@ describe("stop({ reason }) preserves dedicated subprocesses across session repla
     for (let i = 0; i < 50; i++) await Promise.resolve();
     await vi.advanceTimersByTimeAsync(0);
 
-    // The queued retry fired despite stop() in between.
-    expect(pi.exec).toHaveBeenCalledTimes(2);
+    // The retry intent survived the swap, parked rather than run on the dead A.
+    expect(piA.exec).toHaveBeenCalledTimes(1);
+    expect(getQueuedSubprocessJobIds()).toContain("j");
 
-    // Cleanup pending second exec.
+    // The new session's scheduler picks it up.
+    const piB = makeMockPi();
+    const schedulerB = makeScheduler(storage, piB);
+    schedulerB.start();
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(piB.exec).toHaveBeenCalled();
+    expect(piA.exec).toHaveBeenCalledTimes(1);
+
     for (let i = 0; i < 30; i++) await Promise.resolve();
     await vi.advanceTimersByTimeAsync(0);
+    (schedulerB as any).stop({ reason: "quit" });
   });
 });
 
@@ -3856,5 +3907,342 @@ describe("scheduled main-session sends and subprocess jobs are mutually exclusiv
     await (scheduler as any).executeJobIfLeader(dedicated);
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(pi.exec).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("session replacement: a retired scheduler never touches its stale pi", () => {
+  /** A cron job whose next natural tick is far away, so only leaked timers can fire it. */
+  function cronJob(overrides: Partial<CronJob> = {}): CronJob {
+    return makeJob({ type: "cron", schedule: "0 0 8 * * *", ...overrides });
+  }
+
+  async function hangExec(pi: ReturnType<typeof makeMockPi>) {
+    let resolveExec!: (value: any) => void;
+    (pi.exec as any).mockImplementationOnce(
+      () => new Promise((r) => { resolveExec = r; })
+    );
+    return { get resolve() { return resolveExec; } };
+  }
+
+  const SUCCESS_PAYLOAD = {
+    stdout: JSON.stringify({
+      type: "agent_end",
+      messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }],
+    }),
+    stderr: "",
+    code: 0,
+    killed: false,
+  };
+
+  async function drain() {
+    for (let i = 0; i < 60; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  it("does not re-arm timers when a dedicated run completes after stop() (resync leak)", async () => {
+    // The original defect: executeDedicatedJob's tail calls resyncTimersFromStorage
+    // after an awaited exec that straddled a /new. stop() had emptied the timer
+    // maps, so every enabled job looked like it was missing a timer and a full
+    // fresh set was armed on the dead instance — unreapable, and firing against an
+    // invalidated pi for the life of the host process.
+    const running = cronJob({ id: "ded", dedicatedContext: true });
+    const other = cronJob({ id: "other", name: "Other" });
+    const storage = makeMockStorage([running, other]);
+    const piA = makeMockPi();
+    const schedulerA = makeScheduler(storage, piA);
+    schedulerA.start();
+
+    const hung = await hangExec(piA);
+    void schedulerA.runJobNow("ded");
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    expect(piA.exec).toHaveBeenCalledTimes(1);
+
+    const sendCallsBeforeStop = piA.sendMessage.mock.calls.length;
+    (schedulerA as any).stop({ reason: "new" });
+
+    hung.resolve(SUCCESS_PAYLOAD);
+    await drain();
+
+    // No timers of any kind survived on the retired instance.
+    expect((schedulerA as any).jobs.size).toBe(0);
+    expect((schedulerA as any).intervals.size).toBe(0);
+    expect((schedulerA as any).retries.size).toBe(0);
+    expect(piA.exec).toHaveBeenCalledTimes(1);
+    expect(piA.sendMessage.mock.calls.length).toBe(sendCallsBeforeStop);
+
+    // And nothing fires later either — covers both the re-armed cron timer and a
+    // leaked 10-minute retry timer.
+    await vi.advanceTimersByTimeAsync(RETRY_MS + 60_000);
+    expect(piA.exec).toHaveBeenCalledTimes(1);
+    expect(piA.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("resyncTimersFromStorage is a no-op once stopped", async () => {
+    const storage = makeMockStorage([cronJob({ id: "a" }), cronJob({ id: "b", name: "B" })]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+    scheduler.start();
+    (scheduler as any).stop({ reason: "reload" });
+    pi.events.emit.mockClear();
+
+    (scheduler as any).resyncTimersFromStorage();
+
+    expect((scheduler as any).jobs.size).toBe(0);
+    expect((scheduler as any).intervals.size).toBe(0);
+    const addEmits = pi.events.emit.mock.calls.filter(
+      (c: any[]) => c[0] === "cron:change" && c[1]?.type === "add"
+    );
+    expect(addEmits).toHaveLength(0);
+  });
+
+  it("scheduleRetryTimer arms nothing once stopped", async () => {
+    const storage = makeMockStorage([cronJob({ id: "j", guaranteed: true })]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+    scheduler.start();
+    (scheduler as any).stop({ reason: "new" });
+
+    (scheduler as any).scheduleRetryTimer("j");
+
+    expect((scheduler as any).retries.size).toBe(0);
+    await vi.advanceTimersByTimeAsync(RETRY_MS + 1000);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.exec).not.toHaveBeenCalled();
+  });
+
+  it("a stale-ctx spawn refusal is recorded as 'did not run', not as a failure", async () => {
+    // pi.exec throwing the stale message means assertActive() rejected the call
+    // before spawning anything. Recording it is what produced the phantom
+    // "[exit=? killed=? duration=0s] [error] ... ctx is stale" review entries.
+    const job = cronJob({
+      id: "s",
+      standalone: true,
+      guaranteed: true,
+      lastStatus: "success",
+      runCount: 3,
+    });
+    const storage = makeMockStorage([job]);
+    const pi = makeStalePi();
+    const scheduler = makeScheduler(storage, pi);
+
+    await (scheduler as any).executeDedicatedJob(job);
+    await drain();
+
+    // No report, no phantom failure, no consumed guaranteed retry.
+    expect(storage.addRunRecord).not.toHaveBeenCalled();
+    expect(storage._runHistory).toHaveLength(0);
+    const after = storage._store.get("s")!;
+    expect(after.lastStatus).toBe("success");
+    expect(after.runCount).toBe(3);
+    expect(after.runnerPid).toBeUndefined();
+    expect(after.runStartedAt).toBeUndefined();
+    expect((scheduler as any).retries.size).toBe(0);
+
+    // Parked for the live scheduler instead of dropped.
+    expect(getQueuedSubprocessJobIds()).toContain("s");
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands a stale-refused job to the live scheduler, which runs it exactly once", async () => {
+    const job = cronJob({ id: "s", standalone: true, guaranteed: true });
+    const storage = makeMockStorage([job]);
+    const staleP = makeStalePi();
+    const schedulerA = makeScheduler(storage, staleP);
+
+    await (schedulerA as any).executeDedicatedJob(job);
+    await drain();
+    expect(getQueuedSubprocessJobIds()).toContain("s");
+
+    const piB = makeMockPi();
+    const schedulerB = makeScheduler(storage, piB);
+    schedulerB.start();
+    await drain();
+
+    expect(piB.exec).toHaveBeenCalledTimes(1);
+    const argv = (piB.exec.mock.calls[0] as unknown as unknown[])[1] as string[];
+    expect(argv).toEqual(expect.arrayContaining(["--mode", "json", "-p"]));
+    expect(staleP.exec).toHaveBeenCalledTimes(1);
+
+    (schedulerB as any).stop({ reason: "quit" });
+  });
+
+  it("a stale-ctx refusal of a command job records nothing and hands off", async () => {
+    const job = cronJob({ id: "c", command: true, guaranteed: true, prompt: "echo hi" });
+    const storage = makeMockStorage([job]);
+    const staleP = makeStalePi();
+    const schedulerA = makeScheduler(storage, staleP);
+
+    await (schedulerA as any).executeCommandJob(job);
+    await drain();
+
+    expect(storage.addRunRecord).not.toHaveBeenCalled();
+    expect((schedulerA as any).retries.size).toBe(0);
+    expect(getQueuedSubprocessJobIds()).toContain("c");
+
+    const piB = makeMockPi();
+    const schedulerB = makeScheduler(storage, piB);
+    schedulerB.start();
+    await drain();
+
+    expect(piB.exec).toHaveBeenCalledTimes(1);
+    const bashCall = piB.exec.mock.calls[0] as unknown as unknown[];
+    expect(bashCall[0]).toBe("bash");
+    expect(bashCall[1]).toEqual(["-c", "echo hi"]);
+
+    (schedulerB as any).stop({ reason: "quit" });
+  });
+
+  it("does not send when the session is replaced during the leadership wait", async () => {
+    // acquireLeadership sleeps up to a second and is the only unguarded await on
+    // the main-session path.
+    let resolveLeader!: (v: boolean) => void;
+    vi.spyOn(CronScheduler.prototype as any, "acquireLeadership").mockImplementation(
+      () => new Promise((r) => { resolveLeader = r; })
+    );
+    const job = makeJob({ id: "m", guaranteed: true });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    void (scheduler as any).executeJobIfLeader(job);
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    (scheduler as any).stop({ reason: "new" });
+    resolveLeader(true);
+    await drain();
+
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    expect(storage.addRunRecord).not.toHaveBeenCalled();
+    expect((scheduler as any).sending).toBe(false);
+  });
+
+  it("a stale-ctx send in executeJob is not a failed run (but a real throw still is)", async () => {
+    // Called directly to bypass the L2 guard and exercise the catch itself. The
+    // companion case — a non-stale synchronous throw, which correctly DOES arm a
+    // retry — is covered by the "sendUserMessage throws" test earlier in the file.
+    const job = makeJob({ id: "m", guaranteed: true, lastStatus: "success", runCount: 2 });
+    const storage = makeMockStorage([job]);
+    const pi = makeStalePi();
+    const scheduler = makeScheduler(storage, pi);
+
+    await (scheduler as any).executeJob(job);
+    await drain();
+
+    const after = storage._store.get("m")!;
+    expect(after.lastStatus).toBe("success");
+    expect(after.runCount).toBe(2);
+    expect((scheduler as any).retries.size).toBe(0);
+    expect((scheduler as any).sending).toBe(false);
+    await vi.advanceTimersByTimeAsync(RETRY_MS + 1000);
+    expect(storage.addRunRecord).not.toHaveBeenCalled();
+  });
+
+  it("triggerRetry sends a standalone job to a subprocess, not into the live session", async () => {
+    // standalone was missing from triggerRetry's dispatch, so a failed guaranteed
+    // standalone retry injected the job prompt into the user's live agent turn.
+    const job = makeJob({
+      id: "sa",
+      standalone: true,
+      dedicatedContext: false,
+      guaranteed: true,
+      type: "once",
+    });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    (scheduler as any).triggerRetry("sa");
+    await drain();
+
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+    expect((pi.exec.mock.calls[0] as unknown as unknown[])[1]).toEqual(
+      expect.arrayContaining(["--mode", "json", "-p"])
+    );
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("routes cron:change to the live session's event bus after a swap", async () => {
+    // pi.events is per-session, so emitting on the retired instance's bus reaches
+    // nobody — the new session's widget and report indicator never refresh.
+    const job = cronJob({ id: "ded", dedicatedContext: true });
+    const storage = makeMockStorage([job]);
+    const piA = makeMockPi();
+    const schedulerA = makeScheduler(storage, piA);
+    schedulerA.start();
+
+    const hung = await hangExec(piA);
+    void schedulerA.runJobNow("ded");
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    (schedulerA as any).stop({ reason: "new" });
+
+    const piB = makeMockPi();
+    const schedulerB = makeScheduler(storage, piB);
+    schedulerB.start();
+    const aEmitsBefore = piA.events.emit.mock.calls.length;
+    piB.events.emit.mockClear();
+
+    hung.resolve(SUCCESS_PAYLOAD);
+    await drain();
+
+    expect(piB.events.emit).toHaveBeenCalledWith("cron:change", expect.anything());
+    expect(piA.events.emit.mock.calls.length).toBe(aEmitsBefore);
+
+    (schedulerB as any).stop({ reason: "quit" });
+  });
+
+  it("purges phantom stale-ctx run records on start() and clears their job status", async () => {
+    const phantom: RunRecord = {
+      id: "r1",
+      jobId: "j",
+      jobName: "Job",
+      jobPrompt: "p",
+      schedule: "0 0 8 * * *",
+      jobType: "cron",
+      startTime: new Date().toISOString(),
+      endTime: new Date().toISOString(),
+      output:
+        "[exit=? killed=? duration=0s]\n[error]\nThis extension ctx is stale after session " +
+        "replacement or reload. Do not use a captured pi or command ctx after ctx.newSession().",
+      status: "error",
+      standalone: true,
+    };
+    const genuine: RunRecord = {
+      ...phantom,
+      id: "r2",
+      jobId: "k",
+      output: "[exit=1 killed=false duration=12s]\n[stderr]\nboom",
+    };
+    const mentionsStale: RunRecord = {
+      ...phantom,
+      id: "r3",
+      jobId: "m",
+      // A real run that merely talks about the error must survive.
+      output:
+        "[exit=0 killed=false duration=30s]\n[assistant] I investigated why 'extension ctx is stale' appears.",
+      status: "success",
+    };
+    const storage = makeMockStorage(
+      [
+        cronJob({ id: "j", standalone: true, lastStatus: "error" }),
+        cronJob({ id: "k", name: "K", lastStatus: "error" }),
+      ],
+      [phantom, genuine, mentionsStale]
+    );
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    scheduler.start();
+    await drain();
+
+    expect(storage._runHistory.map((r) => r.id)).toEqual(["r2", "r3"]);
+    // The phantom failure it left on the job is cleared too...
+    expect(storage._store.get("j")!.lastStatus).toBeUndefined();
+    // ...but a job whose failure was genuine keeps it.
+    expect(storage._store.get("k")!.lastStatus).toBe("error");
+
+    (scheduler as any).stop({ reason: "quit" });
   });
 });

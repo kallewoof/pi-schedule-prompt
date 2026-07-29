@@ -5,13 +5,20 @@ import { Cron } from "croner";
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import type { CronJob, CronChangeEvent, RunOutputBlock, RunRecord, SessionShutdownReason } from "./types.js";
 import type { CronStorage } from "./storage.js";
+import { execSubprocess, resolvePiInvocation, type ExecFn } from "./exec.js";
 
 const GUARANTEED_RETRY_DELAY_MS = 10 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MS = 60 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MIN = DEDICATED_JOB_TIMEOUT_MS / 60_000;
 
-/** pi-mono's `execCommand` maxBuffer cap per stdout/stderr stream (see `ExecResult.truncated`). */
+/**
+ * maxBuffer cap per stdout/stderr stream for subprocess jobs (see
+ * `ExecResult.truncated`). Passed explicitly to `execSubprocess`, and rendered to
+ * the user by `detectFailureHint`, so this is the authoritative value — not just
+ * a description of someone else's default.
+ */
 const SUBPROCESS_MAX_OUTPUT_MB = 256;
+const SUBPROCESS_MAX_OUTPUT_CHARS = SUBPROCESS_MAX_OUTPUT_MB * 1024 * 1024;
 /** How close to the real timeout a kill still counts as "the timeout" (kill+drain slack). */
 const TIMEOUT_PROXIMITY_TOLERANCE_S = 60;
 /** Tail-snippet caps for "what was the agent doing right before it got killed". */
@@ -33,7 +40,7 @@ const STALE_RUNNING_MS = DEDICATED_JOB_TIMEOUT_MS + 5 * 60 * 1000;
  * how old an in-flight entry may get before it's treated as leaked and evicted.
  *
  * `executeCommandJob`/`executeDedicatedJob` clear their in-flight entry in a
- * `finally`, so a normally-settling `pi.exec` always frees the slot. But if the
+ * `finally`, so a normally-settling `exec` always frees the slot. But if the
  * awaited `exec` never settles (hung child, ineffective `timeout`), the entry
  * leaks and `isSubprocessSlotBusy()` stays true forever — every later command/
  * dedicated job then queues and never dispatches. The sweep guarantees the slot
@@ -147,9 +154,37 @@ const pendingCommandRetriesGlobal = new Set<string>();
  * dispatch — we re-read at drain time.
  */
 type SubprocessKind = "dedicated" | "command";
-type SubprocessQueueEntry = { kind: SubprocessKind; jobId: string };
+type SubprocessQueueEntry = {
+  kind: SubprocessKind;
+  jobId: string;
+  /**
+   * Last-known snapshot, consulted **only** when the job has since vanished from
+   * storage — a successful `once` job is removed on completion, yet a retry of it
+   * that was requested while it ran must still be able to run. Storage stays
+   * authoritative whenever the job is still there (see the jobIds-not-snapshots
+   * rationale above).
+   */
+  snapshot?: CronJob;
+};
 const subprocessQueue: SubprocessQueueEntry[] = [];
 let activeScheduler: CronScheduler | null = null;
+
+/**
+ * True when `err` is pi-mono's "you kept a ctx across a session replacement"
+ * guard (`ExtensionRuntime.invalidate()` → `assertActive()`, thrown from
+ * `AgentSession.dispose()` onward for the disposed session's `pi`).
+ *
+ * Such a call **never reached its target**: `assertActive()` runs before the
+ * action body, so `pi.exec` never spawned and `sendMessage` never queued. Callers
+ * must therefore treat it as "did not run", never as "ran and failed" — recording
+ * it as a failed run is what produced phantom
+ * `[exit=? killed=? duration=0s] [error] This extension ctx is stale ...` reports
+ * in the /schedule-prompt review queue.
+ */
+export function isStaleCtxError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /stale after session replacement|extension ctx is stale/i.test(message);
+}
 
 function isSubprocessSlotBusy(): boolean {
   return inFlightDedicated.size > 0 || inFlightCommand.size > 0;
@@ -284,21 +319,44 @@ export class CronScheduler {
   private deferralTimers = new Set<NodeJS.Timeout>();
 
   /**
-   * True after stop(). Async work (e.g. an executeDedicatedJob that was past
-   * `await pi.exec(...)` when /new fired) may still try to send notifications
-   * after the captured `pi` has been invalidated by pi-mono's
-   * `_extensionRunner.invalidate()`. Treat any send-after-stop as a no-op so
-   * the trailing notify doesn't throw a stale-ctx error into the new session.
+   * True after stop() — i.e. this instance has been retired by a session swap and
+   * `this.pi` is (or is about to be) a ctx pi-mono has invalidated.
+   *
+   * `stopped` is a *reliable* proxy for "the ctx is stale", not a heuristic:
+   * pi-mono's `AgentSessionRuntime.teardownCurrent()` emits `session_shutdown`
+   * (which index.ts turns into our `stop({reason})`) and only *then* calls
+   * `AgentSession.dispose()` → `_extensionRunner.invalidate()`. So `stopped`
+   * strictly precedes staleness, and guarding on it is the primary defense;
+   * `isStaleCtxError` is only belt-and-braces for hosts that dispose without
+   * shutting down first.
+   *
+   * Three layers enforce "a retired instance touches nothing":
+   *  - L1 arm nothing: `scheduleJob`, `scheduleRetryTimer` and
+   *    `processNextDeferred` refuse to create timers once stopped. stop() already
+   *    drained the tracking maps, so a timer armed afterwards is unreapable — it
+   *    would fire against a stale `pi` for the life of the host process.
+   *  - L2 start nothing: the dispatch entry points bail, including right after
+   *    the only unguarded await on the path (`acquireLeadership`'s 1s sleep).
+   *  - L3 record nothing: if a stale-ctx error escapes anyway, the run is rolled
+   *    back and handed to the live scheduler instead of persisted as a failure.
    */
   private stopped = false;
 
   private readonly storage: CronStorage;
   private readonly pi: ExtensionAPI;
   private readonly leaderPidPath: string;
+  /**
+   * How subprocess jobs are spawned. Deliberately NOT `pi.exec`: that is bound to
+   * the session's ExtensionRuntime and throws once the session is replaced, even
+   * though the child process it would spawn needs nothing from that session. See
+   * src/exec.ts. Injectable so tests can supply a fake.
+   */
+  private readonly exec: ExecFn;
 
-  constructor(storage: CronStorage, pi: ExtensionAPI) {
+  constructor(storage: CronStorage, pi: ExtensionAPI, exec: ExecFn = execSubprocess) {
     this.storage = storage;
     this.pi = pi;
+    this.exec = exec;
     this.leaderPidPath = path.join(storage.getPiDir(), "leader.pid");
   }
 
@@ -321,6 +379,7 @@ export class CronScheduler {
     // taking the job snapshot — storage has no in-memory cache, so reads after this
     // reflect the resets and the loop below sees the recovered "error" status.
     this.recoverStaleRunningJobs(now);
+    this.purgePhantomStaleCtxRuns();
     const allJobs = this.storage.getAllJobs();
 
     for (const job of allJobs) {
@@ -438,6 +497,46 @@ export class CronScheduler {
       this.storage.updateJob(job.id, { lastStatus: "error" });
       const recovered = this.storage.getJob(job.id);
       if (recovered) this.emitChange({ type: "update", job: recovered });
+    }
+  }
+
+  /**
+   * Drop persisted run records for runs that never actually happened.
+   *
+   * Before the guards above existed, a retired scheduler dispatching a subprocess
+   * job would have its spawn refused by pi-mono's stale-ctx guard and then record
+   * the refusal as the job's output — a `[exit=? killed=? duration=0s]` record
+   * with the stale-ctx message, which lands in the `/schedule-prompt review` queue
+   * as a phantom failure the user has to click past. Those records may still be on
+   * disk from an earlier version, so clear them once at startup rather than making
+   * the user dismiss each one.
+   *
+   * The `exit=?` header is required in addition to the message match: it is the
+   * "we never got an exit code because nothing was spawned" signature, so a real
+   * run that merely *mentions* the stale-ctx string in its transcript is kept.
+   */
+  private purgePhantomStaleCtxRuns(): void {
+    const affectedJobIds = new Set<string>();
+    const removed = this.storage.removeRunRecords((record) => {
+      const output = record.output ?? "";
+      if (!output.startsWith("[exit=? killed=?") || !isStaleCtxError(output)) return false;
+      affectedJobIds.add(record.jobId);
+      return true;
+    });
+    if (removed === 0) return;
+    console.warn(
+      `[scheduler] purged ${removed} phantom run record${removed > 1 ? "s" : ""} from runs that ` +
+        `never started (stale ctx after session replacement)`
+    );
+    // Those runs never happened, so the "error" they left on the job is equally
+    // phantom. Clear it so the widget stops showing a failure and the guaranteed
+    // paths stop treating the job as needing recovery from a failed attempt.
+    for (const jobId of affectedJobIds) {
+      const job = this.storage.getJob(jobId);
+      if (!job || job.lastStatus !== "error") continue;
+      this.storage.updateJob(jobId, { lastStatus: undefined });
+      const cleared = this.storage.getJob(jobId);
+      if (cleared) this.emitChange({ type: "update", job: cleared });
     }
   }
 
@@ -896,6 +995,12 @@ export class CronScheduler {
   // --- Scheduling ---
 
   private scheduleJob(job: CronJob): void {
+    // L1: a retired instance must never arm a timer. stop() already drained
+    // `this.jobs`/`this.intervals`, so anything armed after it is unreapable —
+    // the next start() only stops `activeScheduler`, which is no longer us — and
+    // when it fires, `this.pi` is a ctx pi-mono has invalidated. This is the
+    // single choke point for every timer that reaches executeJobIfLeader.
+    if (this.stopped) return;
     try {
       if (job.type === "interval" && job.intervalMs) {
         this.intervalAnchors.set(job.id, Date.now());
@@ -943,6 +1048,19 @@ export class CronScheduler {
    * if that becomes necessary.
    */
   private resyncTimersFromStorage(): void {
+    // The reconciliation this performs — "which of MY timers disagree with
+    // disk?" — is meaningless once stop() emptied the timer maps: every enabled
+    // job then looks like it is missing a timer, so a retired instance would
+    // re-arm a full fresh set that nothing will ever clear. That was the primary
+    // enabler of the phantom "stale ctx" run reports, since the only caller is
+    // the tail of executeDedicatedJob, i.e. after an awaited exec that may have
+    // straddled a /new. The live scheduler's own start() already reconciled.
+    //
+    // Guarded here rather than at the call site because the invariant belongs to
+    // the method, and because bailing early also suppresses the add/remove
+    // emitChange churn below — which, now that emitChange routes to the live bus,
+    // would visibly flicker the new session's widget.
+    if (this.stopped) return;
     const diskJobs = this.storage.getAllJobs();
     const diskIds = new Set(diskJobs.map((j) => j.id));
 
@@ -1072,12 +1190,21 @@ export class CronScheduler {
   private enqueueOrRunSubprocess(kind: SubprocessKind, job: CronJob): "fired" | "queued" | "skipped" {
     // Claim active-scheduler slot if no one has yet (e.g. tests that invoke
     // dispatchers without calling start()). Production always sets this in
-    // start(); this fallback just makes the implicit lifecycle work.
-    if (activeScheduler === null) activeScheduler = this;
+    // start(); this fallback just makes the implicit lifecycle work. Excluded for
+    // a stopped instance: stop() nulls `activeScheduler`, so without the check a
+    // retired scheduler could resurrect itself as the drain target and every
+    // later queued job would dispatch through its stale `pi`.
+    if (activeScheduler === null && !this.stopped) activeScheduler = this;
 
     const inFlight = kind === "dedicated" ? inFlightDedicated : inFlightCommand;
     if (inFlight.has(job.id)) return "skipped";
     if (subprocessQueue.some((e) => e.jobId === job.id)) return "queued";
+
+    // L2: retired — park it for the live scheduler instead of dispatching here.
+    if (this.stopped) {
+      this.handOffSubprocessJob(kind, job.id, { snapshot: job });
+      return "queued";
+    }
 
     // Queue if another subprocess holds the slot, OR if this scheduler is mid a
     // scheduled main-session send/retry: the two scheduled domains are mutually
@@ -1116,7 +1243,10 @@ export class CronScheduler {
       if (sched.sending || sched.retrying) break;
       const next = subprocessQueue.shift();
       if (!next) break;
-      const fresh = sched.storage.getJob(next.jobId);
+      // Storage stays authoritative; the snapshot only covers a job that has
+      // since vanished from it (a successful `once` job is removed on completion,
+      // yet a retry requested while it ran must still be able to run).
+      const fresh = sched.storage.getJob(next.jobId) ?? next.snapshot;
       if (!fresh || !fresh.enabled) continue;
       if (next.kind === "dedicated") {
         void sched.executeDedicatedJob(fresh);
@@ -1130,6 +1260,43 @@ export class CronScheduler {
     if (!isSubprocessSlotBusy() && activeScheduler) {
       activeScheduler.recoverDeferredIfIdle();
     }
+  }
+
+  /**
+   * Hand a dedicated/command dispatch to whoever the live scheduler is.
+   *
+   * Never dispatch through `this` from a completion or post-await path: that code
+   * can resume long after a session swap retired this instance, at which point
+   * `this.pi` is a ctx pi-mono has invalidated. (Historically this is exactly how
+   * `[exit=? killed=? duration=0s] [error] ... ctx is stale` reports were born:
+   * the spawn threw before starting anything and the throw was recorded as the
+   * job's output.)
+   *
+   * Parking the (kind, jobId) pair on the module-scope queue handles both cases
+   * without an `activeScheduler === null` special case:
+   *  - a live scheduler exists → drainSubprocessQueue dispatches through it now;
+   *  - we are between session_shutdown and session_start → the entry simply
+   *    waits, and the next start() drains it after its own missed-job triage. No
+   *    double-fire: enqueueOrRunSubprocess and both executors dedup against the
+   *    queue and the in-flight maps.
+   *
+   * `priority: "front"` keeps a user-requested retry ahead of ordinary queued
+   * work; `snapshot` keeps an already-removed `once` job dispatchable.
+   */
+  private handOffSubprocessJob(
+    kind: SubprocessKind,
+    jobId: string,
+    opts?: { priority?: "front" | "back"; snapshot?: CronJob }
+  ): void {
+    if (!subprocessQueue.some((e) => e.jobId === jobId)) {
+      const entry: SubprocessQueueEntry = { kind, jobId, snapshot: opts?.snapshot };
+      if (opts?.priority === "front") {
+        subprocessQueue.unshift(entry);
+      } else {
+        subprocessQueue.push(entry);
+      }
+    }
+    this.drainSubprocessQueue();
   }
 
   /**
@@ -1206,6 +1373,10 @@ export class CronScheduler {
   }
 
   private async executeJobIfLeader(job: CronJob): Promise<void> {
+    // L2: a retired instance dispatches nothing. Its timers should already be
+    // gone, but a tick can also arrive from a cron callback that fired just
+    // before stop().
+    if (this.stopped) return;
     if (job.command) {
       // Shell command — runs in a child process, never invokes the agent.
       // Routed through the host-wide subprocess queue so it doesn't run in
@@ -1257,6 +1428,15 @@ export class CronScheduler {
     // once the send actually goes out.
     this.lastSendAt = Date.now();
     const isLeader = await this.acquireLeadership();
+    // L2: acquireLeadership sleeps up to a second, and it is the only unguarded
+    // await on this path — a tick landing within that second of a session swap
+    // would otherwise resume here and send through an invalidated `pi`. Release
+    // the gate but do NOT drive the deferred queue: stop() already cleared it and
+    // re-driving it is precisely what we're avoiding.
+    if (this.stopped) {
+      this.sending = false;
+      return;
+    }
     if (!isLeader) {
       this.sending = false;
       this.processNextDeferred();
@@ -1266,6 +1446,12 @@ export class CronScheduler {
   }
 
   private async executeJob(job: CronJob): Promise<void> {
+    // L2: second line of defense for the leadership race above, and cover for any
+    // direct entry into executeJob.
+    if (this.stopped) {
+      this.sending = false;
+      return;
+    }
     // Final guard after leadership wait: if the agent started (or pi reports it is
     // streaming) while we waited, defer instead of racing against isStreaming and
     // producing an error. The piReportsIdle() re-check here closes the window
@@ -1365,6 +1551,18 @@ export class CronScheduler {
         this.emitChange({ type: "fire", job });
       }
     } catch (error) {
+      // L3: a stale ctx means assertActive() threw before the send reached the
+      // session — the job did not run, so don't bump lastRun/lastStatus and don't
+      // arm a guaranteed retry on this dead instance. The live session's start()
+      // triage owns the job now. (Deliberately no processNextDeferred(): stop()
+      // already cleared that queue.) The non-stale synchronous-throw case below is
+      // a genuine failure and keeps its retry.
+      if (isStaleCtxError(error)) {
+        console.warn(`[scheduler] job ${job.id} send skipped: stale ctx after session replacement`);
+        this.sending = false;
+        this.rollbackRunClaim(job);
+        return;
+      }
       console.error(`Failed to execute job ${job.id}:`, error);
       const errMsg = error instanceof Error ? error.message : String(error);
 
@@ -1409,6 +1607,13 @@ export class CronScheduler {
    * in which case the job is deferred until the active retry resolves.
    */
   private scheduleRetryTimer(jobId: string): void {
+    // L1: same rule as scheduleJob. Guarding here covers every call site at once
+    // — several of them (the subprocess completion paths, triggerRetry's catches)
+    // are reachable after stop(), where `this.retries` has already been drained
+    // and a fresh 10-minute timer would re-fire against a stale `pi` for the life
+    // of the host process. A retired instance's retries belong to the live
+    // scheduler, which picks them up via its own missed-job triage on start().
+    if (this.stopped) return;
     // Cancel any pending retry for this job before creating a new one.
     // Without this, scheduleRetryTimer being called twice (e.g. once from start()
     // for an error-state job and again after a fresh failure of the same job)
@@ -1447,6 +1652,12 @@ export class CronScheduler {
    * no duplicate user message), otherwise falls back to a fresh sendUserMessage.
    */
   private triggerRetry(jobId: string): void {
+    // L2: a retired instance must not retry. This is also the only thing standing
+    // between a stale `pi` and `retryLastTurn()` below, which — unlike every other
+    // ExtensionAPI action — is NOT guarded by pi-mono's assertActive(). It would
+    // therefore not throw; it would silently drive the disposed session's bound
+    // handler while we recorded the retry as having happened.
+    if (this.stopped) return;
     const current = this.storage.getJob(jobId);
     if (!current || !current.enabled || !current.guaranteed) return;
 
@@ -1454,7 +1665,12 @@ export class CronScheduler {
       this.enqueueOrRunSubprocess("command", current);
       return;
     }
-    if (current.dedicatedContext) {
+    // `standalone` belongs here too: it runs in a subprocess exactly like
+    // `dedicatedContext` (see executeJobIfLeader, runJobNow and start()'s triage,
+    // which all test both flags). Omitting it sent a failed standalone retry down
+    // the main-session path below, injecting the job prompt into the user's live
+    // turn with no report and no session file.
+    if (current.dedicatedContext || current.standalone) {
       this.enqueueOrRunSubprocess("dedicated", current);
       return;
     }
@@ -1486,6 +1702,14 @@ export class CronScheduler {
         // retryLastTurn() threw (e.g. context changed unexpectedly) — reset and retry later.
         this.retrying = false;
         this.retryingJobId = null;
+        // L3: a stale ctx means the retry never reached the session, so it isn't a
+        // failed attempt. Leave the job's status alone and let the live scheduler
+        // own it; recording an error here would consume the guaranteed budget for
+        // something that never ran.
+        if (isStaleCtxError(error)) {
+          console.warn(`[scheduler] retry for job ${jobId} skipped: stale ctx after session replacement`);
+          return;
+        }
         console.error(`retryLastTurn failed for job ${jobId}:`, error);
         this.storage.updateJob(jobId, { lastStatus: "error" });
         this.scheduleRetryTimer(jobId);
@@ -1508,6 +1732,11 @@ export class CronScheduler {
       } catch (error) {
         this.retrying = false;
         this.retryingJobId = null;
+        // L3: see the retryLastTurn branch above — never ran, so never failed.
+        if (isStaleCtxError(error)) {
+          console.warn(`[scheduler] retry re-send for job ${jobId} skipped: stale ctx after session replacement`);
+          return;
+        }
         const errMsg = error instanceof Error ? error.message : String(error);
         console.error(`Failed to re-send job ${jobId}:`, error);
         this.storage.updateJob(jobId, { lastStatus: "error" });
@@ -1521,6 +1750,12 @@ export class CronScheduler {
     // Cross-instance dedup: if a prior scheduler already has this job in
     // flight (e.g. survived a /new), don't fire a duplicate subprocess.
     if (inFlightDedicated.has(job.id)) return;
+    // L2: retired — the run belongs to the live scheduler, not to us. Bailing
+    // without handing off would silently drop the job.
+    if (this.stopped) {
+      this.handOffSubprocessJob("dedicated", job.id, { snapshot: job });
+      return;
+    }
 
     const startTime = new Date().toISOString();
     const controller = new AbortController();
@@ -1558,7 +1793,7 @@ export class CronScheduler {
     // parking is strictly worse than incidental steering for status messages.
     const notify = (customType: string, text: string, details: Record<string, unknown>) => {
       // If the scheduler was stopped (e.g. by session_shutdown during /new) while
-      // a dedicated subprocess was past `await pi.exec(...)`, the captured `pi`
+      // a dedicated subprocess was past its `await exec(...)`, the captured `pi`
       // has been invalidated by pi-mono and sendMessage would throw a stale-ctx
       // error. The new session shouldn't receive notifications about the prior
       // session's runs anyway, so drop them.
@@ -1585,7 +1820,7 @@ export class CronScheduler {
         // first), don't propagate — it would surface as an uncaught exception
         // from the cron tick.
         const message = err instanceof Error ? err.message : String(err);
-        if (/stale after session replacement|extension ctx is stale/i.test(message)) {
+        if (isStaleCtxError(err)) {
           console.warn(
             `[scheduler] notify dropped (stale ctx) customType=${customType} jobId=${job.id}`
           );
@@ -1616,19 +1851,24 @@ export class CronScheduler {
     let blocks: RunOutputBlock[] | undefined;
     let sessionFilePath: string | undefined;
     let tailSnippet: string | undefined;
+    let staleCtx = false;
     const startMs = Date.now();
 
     try {
-      const result = await this.pi.exec(
-        "pi",
-        [
-          "--mode", "json",
-          "-p",
-          "--session-dir", DEDICATED_SESSION_DIR,
-          wrappedPrompt,
-        ],
-        { signal: controller.signal, timeout: DEDICATED_JOB_TIMEOUT_MS }
-      );
+      const invocation = resolvePiInvocation([
+        "--mode", "json",
+        "-p",
+        "--session-dir", DEDICATED_SESSION_DIR,
+        wrappedPrompt,
+      ]);
+      const result = await this.exec(invocation.command, invocation.args, {
+        // Spawn in the store's project dir so the child's own CronStorage and
+        // leader.pid resolve to the same files as ours.
+        cwd: this.storage.getCwd(),
+        signal: controller.signal,
+        timeout: DEDICATED_JOB_TIMEOUT_MS,
+        maxBuffer: SUBPROCESS_MAX_OUTPUT_CHARS,
+      });
       const durationS = Math.round((Date.now() - startMs) / 1000);
       const formatted = formatDedicatedRunOutput(
         result.stdout, result.stderr, result.code, result.killed, durationS, result.truncated ?? false
@@ -1652,12 +1892,35 @@ export class CronScheduler {
         this.drainSubprocessQueue();
         return;
       }
-      const durationS = Math.round((Date.now() - startMs) / 1000);
-      const errMsg = error instanceof Error ? error.message : String(error);
-      output = `[exit=? killed=? duration=${durationS}s]\n[error]\n${errMsg}`;
-      status = "error";
+      if (isStaleCtxError(error)) {
+        // Nothing was spawned: the guard runs before the spawn, so this is a
+        // "could not start", not a "started and failed". Flag it and bail below —
+        // recording it produced the phantom
+        // "[exit=? killed=? duration=0s] [error] ... ctx is stale" reports. Set a
+        // flag rather than returning here so the `finally` still frees the slot.
+        staleCtx = true;
+      } else {
+        const durationS = Math.round((Date.now() - startMs) / 1000);
+        const errMsg = error instanceof Error ? error.message : String(error);
+        output = `[exit=? killed=? duration=${durationS}s]\n[error]\n${errMsg}`;
+        status = "error";
+      }
     } finally {
       inFlightDedicated.delete(job.id);
+    }
+
+    if (staleCtx) {
+      // Return before the run record, the once/recurring status writes, the
+      // resync and the end notification. Net effect: no report in the review
+      // queue, no phantom failure on the widget, no consumed guaranteed retry —
+      // the job is simply still missed, and the live scheduler runs it.
+      console.warn(
+        `[scheduler] dedicated job "${job.name}" (${job.id}) never started: stale ctx after ` +
+          `session replacement — rolling back and handing off to the live scheduler`
+      );
+      this.rollbackRunClaim(job);
+      this.handOffSubprocessJob("dedicated", job.id, { snapshot: job });
+      return;
     }
 
     const runId = this.captureRunRecordFromOutput(job, output, status, startTime, {
@@ -1722,8 +1985,12 @@ export class CronScheduler {
     // removed from storage on success.
     if (pendingDedicatedRetriesGlobal.has(job.id)) {
       pendingDedicatedRetriesGlobal.delete(job.id);
-      const fresh = this.storage.getJob(job.id) ?? job;
-      void this.executeDedicatedJob(fresh);
+      // Route through the live scheduler rather than `this` — same reason
+      // drainSubprocessQueue does: this continuation runs after an awaited exec
+      // that may have straddled a session swap, so `this.pi` (and, for the
+      // pre-exec.ts code, the spawn itself) can already be stale. "front" keeps
+      // the user-requested retry ahead of ordinary queued work.
+      this.handOffSubprocessJob("dedicated", job.id, { priority: "front", snapshot: job });
       return;
     }
 
@@ -1744,6 +2011,11 @@ export class CronScheduler {
   private async executeCommandJob(job: CronJob): Promise<void> {
     // Cross-instance dedup — same reasoning as executeDedicatedJob.
     if (inFlightCommand.has(job.id)) return;
+    // L2: retired — hand off, same as executeDedicatedJob.
+    if (this.stopped) {
+      this.handOffSubprocessJob("command", job.id, { snapshot: job });
+      return;
+    }
 
     const startTime = new Date().toISOString();
     const controller = new AbortController();
@@ -1795,7 +2067,7 @@ export class CronScheduler {
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        if (/stale after session replacement|extension ctx is stale/i.test(message)) {
+        if (isStaleCtxError(err)) {
           console.warn(
             `[scheduler] notify dropped (stale ctx) customType=${customType} jobId=${job.id}`
           );
@@ -1820,14 +2092,16 @@ export class CronScheduler {
     let stderr = "";
     let exitCode: number | null = null;
     let killed = false;
+    let staleCtx = false;
     const startMs = Date.now();
 
     try {
-      const result = await this.pi.exec(
-        "bash",
-        ["-c", job.prompt],
-        { signal: controller.signal, timeout: DEDICATED_JOB_TIMEOUT_MS }
-      );
+      const result = await this.exec("bash", ["-c", job.prompt], {
+        cwd: this.storage.getCwd(),
+        signal: controller.signal,
+        timeout: DEDICATED_JOB_TIMEOUT_MS,
+        maxBuffer: SUBPROCESS_MAX_OUTPUT_CHARS,
+      });
       const durationS = Math.round((Date.now() - startMs) / 1000);
       stdout = result.stdout;
       stderr = result.stderr;
@@ -1844,13 +2118,28 @@ export class CronScheduler {
         this.drainSubprocessQueue();
         return;
       }
-      const durationS = Math.round((Date.now() - startMs) / 1000);
-      const errMsg = error instanceof Error ? error.message : String(error);
-      stderr = errMsg;
-      output = `[exit=? killed=? duration=${durationS}s]\n[error]\n${errMsg}`;
-      status = "error";
+      if (isStaleCtxError(error)) {
+        // Never spawned — see the dedicated twin for the full reasoning.
+        staleCtx = true;
+      } else {
+        const durationS = Math.round((Date.now() - startMs) / 1000);
+        const errMsg = error instanceof Error ? error.message : String(error);
+        stderr = errMsg;
+        output = `[exit=? killed=? duration=${durationS}s]\n[error]\n${errMsg}`;
+        status = "error";
+      }
     } finally {
       inFlightCommand.delete(job.id);
+    }
+
+    if (staleCtx) {
+      console.warn(
+        `[scheduler] command job "${job.name}" (${job.id}) never started: stale ctx after ` +
+          `session replacement — rolling back and handing off to the live scheduler`
+      );
+      this.rollbackRunClaim(job);
+      this.handOffSubprocessJob("command", job.id, { snapshot: job });
+      return;
     }
 
     const runId = this.captureRunRecordFromOutput(job, output, status, startTime);
@@ -1910,8 +2199,8 @@ export class CronScheduler {
 
     if (pendingCommandRetriesGlobal.has(job.id)) {
       pendingCommandRetriesGlobal.delete(job.id);
-      const fresh = this.storage.getJob(job.id) ?? job;
-      void this.executeCommandJob(fresh);
+      // Route through the live scheduler — see executeDedicatedJob's twin.
+      this.handOffSubprocessJob("command", job.id, { priority: "front", snapshot: job });
       return;
     }
 
@@ -1942,6 +2231,26 @@ export class CronScheduler {
       standalone: extra?.standalone ?? false,
       sessionFilePath: extra?.sessionFilePath,
     });
+  }
+
+  /**
+   * Undo the `lastStatus: "running"` claim written at the top of a run that never
+   * actually started (pi-mono refused the call because our ctx is stale).
+   *
+   * `job` is the caller's pre-run snapshot, so `job.lastStatus` is the value from
+   * before the attempt. Restoring it — and clearing the run-ownership fields —
+   * leaves the job exactly as `recoverStaleRunningJobs()` and start()'s `isMissed`
+   * triage saw it before: no "error" status, no `lastRun`/`runCount` bump, no run
+   * record, and no consumed `guaranteed` retry. The job is simply still missed.
+   */
+  private rollbackRunClaim(job: CronJob): void {
+    this.storage.updateJob(job.id, {
+      lastStatus: job.lastStatus,
+      runnerPid: undefined,
+      runStartedAt: undefined,
+    });
+    const rolled = this.storage.getJob(job.id);
+    if (rolled) this.emitChange({ type: "update", job: rolled });
   }
 
   private captureRunRecord(
@@ -2010,6 +2319,11 @@ export class CronScheduler {
   }
 
   private processNextDeferred(): void {
+    // L1: don't dequeue or arm anything on a retired instance. The handle below
+    // is tracked in `deferralTimers` and cleared by stop(), so this is mostly
+    // belt-and-braces — but a stopped scheduler has no business draining a queue
+    // whose actions all resolve to sends through a stale `pi`.
+    if (this.stopped) return;
     const action = this.deferredActions.shift();
     if (!action) return;
 
@@ -2022,6 +2336,7 @@ export class CronScheduler {
     // setTimeout(0) puts us in the next macrotask, after finishRun.
     const timer = setTimeout(() => {
       this.deferralTimers.delete(timer);
+      if (this.stopped) return;
       if (action.type === "send") {
         void this.executeJobIfLeader(action.job);
       } else {
@@ -2051,7 +2366,19 @@ export class CronScheduler {
   }
 
   private emitChange(event: CronChangeEvent): void {
-    this.pi.events.emit("cron:change", event);
+    // `pi.events` is a PER-SESSION EventBus: pi-mono builds a fresh
+    // DefaultResourceLoader (hence a fresh createEventBus()) for every
+    // AgentSession, and re-invokes the extension factory so index.ts and the
+    // widget re-subscribe to the new bus. A run completing on a retired instance
+    // would otherwise publish to a bus with zero subscribers — which is why a
+    // standalone report finishing across a /new never raised the "reports
+    // available" indicator or refreshed the widget until some later, unrelated
+    // event. Routing to the live scheduler's bus is safe: events.emit is not
+    // assertActive-guarded, and pi-mono's EventBus wraps handlers in try/catch, so
+    // emit can't throw. When activeScheduler === this (the normal case) this is
+    // byte-identical to before; mid-swap (null) it falls back to our own bus.
+    const bus = (activeScheduler ?? this).pi.events;
+    bus.emit("cron:change", event);
   }
 
   // --- Static helpers ---

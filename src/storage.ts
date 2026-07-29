@@ -43,9 +43,11 @@ export function trimRunHistory(history: RunRecord[]): RunRecord[] {
 export class CronStorage {
   private readonly storePath: string;
   private readonly piDir: string;
+  private readonly cwd: string;
 
   constructor(cwd: string) {
-    this.piDir = path.join(cwd, ".pi");
+    this.cwd = path.resolve(cwd);
+    this.piDir = path.join(this.cwd, ".pi");
     this.storePath = path.join(this.piDir, "schedule-prompts.json");
   }
 
@@ -238,6 +240,23 @@ export class CronStorage {
     return true;
   }
 
+  /**
+   * Drop run records matching `predicate` and return how many were removed.
+   *
+   * Saves the filtered history directly rather than going through
+   * `trimRunHistory`, which deliberately protects unacknowledged standalone
+   * reports — the point of this call is to remove records that should never have
+   * been written in the first place, including unread ones.
+   */
+  removeRunRecords(predicate: (record: RunRecord) => boolean): number {
+    const store = this.load();
+    const history = store.runHistory ?? [];
+    const kept = history.filter((r) => !predicate(r));
+    const removed = history.length - kept.length;
+    if (removed > 0) this.save({ ...store, runHistory: kept });
+    return removed;
+  }
+
   /** Mark every standalone report acknowledged. */
   acknowledgeAllReports(): void {
     const store = this.load();
@@ -254,5 +273,20 @@ export class CronStorage {
 
   getPiDir(): string {
     return this.piDir;
+  }
+
+  /**
+   * The project directory this store belongs to.
+   *
+   * Used as the cwd for dedicated/command subprocesses. The child `pi` builds its
+   * own CronStorage from *its* cwd and does leader election against
+   * `<cwd>/.pi/leader.pid`, so spawning from the storage's cwd makes "the child
+   * writes to the same store as its parent" true by construction rather than by
+   * coincidence — and unlike a captured `ctx.cwd` (or `pi.exec`'s closed-over
+   * load-time cwd) it survives session replacement, since CronStorage holds no
+   * session binding.
+   */
+  getCwd(): string {
+    return this.cwd;
   }
 }

@@ -101,6 +101,22 @@ export function resolveRetryTarget(
 }
 
 /**
+ * How `CronScheduler.runJobNow` will actually dispatch this job, for the
+ * `/schedule-prompt retry` acknowledgement.
+ *
+ * Must stay in lockstep with runJobNow's branches: `command` → bash subprocess,
+ * `dedicatedContext` OR `standalone` → `pi` subprocess, everything else → the
+ * live agent session. The point of showing it is to make a wrong dispatch
+ * visible, so it must not lie: this previously tested only `dedicatedContext`
+ * and so reported both standalone and command jobs as "main session".
+ */
+export function describeJobDispatch(job: CronJob): string {
+  if (job.command) return "command subprocess";
+  if (job.dedicatedContext || job.standalone) return "dedicated subprocess";
+  return "main session";
+}
+
+/**
  * Resolve a `/schedule-prompt replay [arg]` argument to a stored RunRecord.
  * Mirrors `resolveRetryTarget` semantics so the same arg syntax works in both
  * subcommands. Returns `null` when nothing matches.
@@ -622,7 +638,7 @@ async function handleRetry(
   // Show the resolved dispatch up front so it's visible in chat history. If
   // the user reports "ran in main session despite dedicatedContext", we can
   // see what the scheduler actually saw at retry time.
-  const ctxLabel = job.dedicatedContext ? "dedicated subprocess" : "main session";
+  const ctxLabel = describeJobDispatch(job);
   // Fire-and-forget: scheduled_prompt_begin / _end notifications carry the result.
   void scheduler
     .runJobNow(job.id)

@@ -19,6 +19,7 @@ import {
   pickJobsToAutoCleanup,
   resolveReplayTarget,
   resolveRetryTarget,
+  describeJobDispatch,
 } from "./index.js";
 import { promoteSessionToResumable } from "./scheduler.js";
 import { initTheme } from "@mariozechner/pi-coding-agent";
@@ -573,5 +574,43 @@ describe("handleEnter session promotion", () => {
       "warn"
     );
     expect(ctx.switchSession).toHaveBeenCalledWith(sessionFile, expect.anything());
+  });
+});
+
+describe("describeJobDispatch", () => {
+  const base = (overrides: Partial<CronJob>): CronJob => ({
+    id: "j",
+    name: "J",
+    schedule: "0 0 8 * * *",
+    prompt: "p",
+    enabled: true,
+    type: "cron",
+    runCount: 0,
+    createdAt: new Date().toISOString(),
+    ...overrides,
+  });
+
+  it("labels a plain job as the main session", () => {
+    expect(describeJobDispatch(base({}))).toBe("main session");
+  });
+
+  it("labels a command job as a command subprocess", () => {
+    expect(describeJobDispatch(base({ command: true }))).toBe("command subprocess");
+  });
+
+  it("labels a dedicatedContext job as a dedicated subprocess", () => {
+    expect(describeJobDispatch(base({ dedicatedContext: true }))).toBe("dedicated subprocess");
+  });
+
+  it("labels a standalone job as a dedicated subprocess, not main session", () => {
+    // Regression: standalone runs in a subprocess via runJobNow, but the label
+    // only tested dedicatedContext and so reported "main session".
+    expect(describeJobDispatch(base({ standalone: true }))).toBe("dedicated subprocess");
+  });
+
+  it("gives command precedence, matching runJobNow's branch order", () => {
+    expect(describeJobDispatch(base({ standalone: true, command: true }))).toBe(
+      "command subprocess"
+    );
   });
 });
