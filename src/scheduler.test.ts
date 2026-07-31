@@ -74,6 +74,9 @@ function makeMockPi() {
   return {
     sendMessage: vi.fn(),
     sendUserMessage: vi.fn(),
+    // Subprocess status readouts go out as session entries, not agent messages —
+    // see CronScheduler.notifyJobStatus().
+    appendEntry: vi.fn(),
     retryLastTurn: vi.fn(),
     exec: vi.fn(async () => ({ stdout: "", stderr: "", code: 0, killed: false })),
     events: { emit: vi.fn(), on: vi.fn(() => () => {}) },
@@ -98,6 +101,7 @@ function makeStalePi() {
   pi.exec.mockImplementation(throwStale as never);
   pi.sendMessage.mockImplementation(throwStale as never);
   pi.sendUserMessage.mockImplementation(throwStale as never);
+  pi.appendEntry.mockImplementation(throwStale as never);
   return pi;
 }
 
@@ -1630,26 +1634,26 @@ describe("runJobNow (public API for /schedule-prompt retry)", () => {
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
   });
 
-  it("dedicated-job notifications keep the prompt out of the message body and never use deliverAs:nextTurn", async () => {
-    // Two invariants in one test:
+  it("dedicated-job notifications are session entries, never agent messages, idle or streaming", async () => {
+    // Three invariants in one test:
     //
-    // 1) Agent-leak protection (structural): pi.sendMessage during a streaming
-    //    turn defaults to agent.steer(), which feeds the message into the next
-    //    assistant prompt. If the message body contained the dedicated prompt
-    //    text, the host agent would pick it up and start executing the
-    //    dedicated job's task itself. Scrub the prompt from content[0].text
-    //    unconditionally — the renderer reads it from details.prompt.
+    // 1) Never an agent message. pi.sendMessage creates a role:"custom" message,
+    //    which pi-mono's convertToLlm turns into a plain role:"user" message —
+    //    and during a streaming turn sendCustomMessage routes it to agent.steer(),
+    //    which the agent loop drains after the turn and answers. That is how
+    //    "[Scheduled Prompt] Processing ended." ended up being replied to as if
+    //    the user had typed it. appendEntry writes a session *entry* instead:
+    //    never in agent.state.messages, so never in context and never steered.
     //
-    // 2) No silent parking: pi-mono's "nextTurn" delivery pushes the message
-    //    into _pendingNextTurnMessages and only emits message_start/_end when
-    //    the user sends another prompt. An idle session never drains the
-    //    queue, so a notification fired during such a session sits invisibly
-    //    forever. We previously gated this on agentRunning ("nextTurn while
-    //    streaming, immediate otherwise"), but agentRunning can stick true
-    //    (overflow recovery suppresses agent_end; stale scheduler bindings
-    //    miss their session's events). The fix: never use nextTurn. With the
-    //    structural prompt-scrub above, immediate emit is safe even during a
-    //    live turn (worst case: a short status notification gets steered in).
+    // 2) No silent parking. deliverAs:"nextTurn" was the other candidate fix, but
+    //    pi-mono holds those in _pendingNextTurnMessages and emits nothing until
+    //    the next user prompt drains the queue — on an idle session a reminder
+    //    would sit invisibly forever. Entries emit immediately either way.
+    //
+    // 3) Agent-leak protection (structural, retained): the dedicated prompt stays
+    //    out of the notification body and is exposed only via details.prompt, so
+    //    even the cross-context message path can't feed the host agent the
+    //    dedicated job's own workflow.
     const job = makeJob({
       id: "ded",
       dedicatedContext: true,
@@ -1673,38 +1677,30 @@ describe("runJobNow (public API for /schedule-prompt retry)", () => {
     });
     const scheduler = makeScheduler(storage, pi);
 
-    // Idle path: no agent_start fired → agentRunning=false → notifications must
-    // be sent without deliverAs so they render immediately.
+    // Idle path: notifications go out as entries, immediately.
     await scheduler.runJobNow(job.id);
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(pi.sendMessage).toHaveBeenCalled();
-    let beginSeen = false;
-    let endSeen = false;
-    for (const call of pi.sendMessage.mock.calls) {
-      const [msg, opts] = call as [any, any];
-      // 1) The notification body must NEVER contain the prompt text.
-      const bodyText = Array.isArray(msg.content) ? msg.content[0]?.text ?? "" : String(msg.content ?? "");
-      expect(bodyText).not.toContain("PROMPT_TEXT_THAT_MUST_NOT_LEAK");
-      // 2) Idle session: deliverAs must NOT be "nextTurn" or the message would
-      //    sit in _pendingNextTurnMessages until the next user prompt.
-      expect(opts?.deliverAs).not.toBe("nextTurn");
-      // 3) The begin notification still routes the prompt through details for the renderer.
-      if (msg.customType === "scheduled_prompt_begin") {
-        beginSeen = true;
-        expect(msg.details?.prompt).toBe("PROMPT_TEXT_THAT_MUST_NOT_LEAK");
-      }
-      if (msg.customType === "scheduled_prompt_end") {
-        endSeen = true;
+    expect(pi.appendEntry).toHaveBeenCalled();
+    // Nothing may reach the agent's message list.
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    const seen = pi.appendEntry.mock.calls.map(([customType]: any[]) => customType);
+    expect(seen).toContain("scheduled_prompt_begin");
+    expect(seen).toContain("scheduled_prompt_end");
+    for (const [customType, data] of pi.appendEntry.mock.calls as [string, any][]) {
+      // The notification body must NEVER contain the prompt text.
+      expect(data?.text ?? "").not.toContain("PROMPT_TEXT_THAT_MUST_NOT_LEAK");
+      // The begin notification still routes the prompt through the structured
+      // payload for the renderer.
+      if (customType === "scheduled_prompt_begin") {
+        expect(data?.prompt).toBe("PROMPT_TEXT_THAT_MUST_NOT_LEAK");
       }
     }
-    expect(beginSeen).toBe(true);
-    expect(endSeen).toBe(true);
 
-    // Streaming path: even with an active agent turn, notifications must NOT
-    // use "nextTurn" — they'd never drain on an idle session. The structural
-    // prompt-scrub above keeps a steered notification from feeding the agent
-    // the dedicated workflow.
+    // Streaming path: an active agent turn must change nothing. This is the
+    // regression that matters — under sendMessage this is exactly where the
+    // agent.steer() branch kicked in and the status line became a user turn.
+    pi.appendEntry.mockClear();
     pi.sendMessage.mockClear();
     pi.exec.mockResolvedValueOnce({
       stdout: JSON.stringify({
@@ -1718,14 +1714,11 @@ describe("runJobNow (public API for /schedule-prompt retry)", () => {
     scheduler.notifyAgentStart();
     await scheduler.runJobNow(job.id);
     await vi.advanceTimersByTimeAsync(0);
-    expect(pi.sendMessage).toHaveBeenCalled();
-    for (const call of pi.sendMessage.mock.calls) {
-      const [msg, opts] = call as [any, any];
+    expect(pi.appendEntry).toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    for (const [, data] of pi.appendEntry.mock.calls as [string, any][]) {
       // Prompt-scrub invariant must still hold under streaming.
-      const bodyText = Array.isArray(msg.content) ? msg.content[0]?.text ?? "" : String(msg.content ?? "");
-      expect(bodyText).not.toContain("PROMPT_TEXT_THAT_MUST_NOT_LEAK");
-      // No silent parking under any condition.
-      expect(opts?.deliverAs).not.toBe("nextTurn");
+      expect(data?.text ?? "").not.toContain("PROMPT_TEXT_THAT_MUST_NOT_LEAK");
     }
   });
 
@@ -2258,19 +2251,18 @@ describe("recurring guaranteed dedicated jobs schedule a retry on failure", () =
     await (scheduler as any).executeDedicatedJob(job);
     await vi.advanceTimersByTimeAsync(RETRY_MS);
 
-    const endCalls = pi.sendMessage.mock.calls
-      .map((call: any) => call[0])
-      .filter((msg: any) => msg.customType === "scheduled_prompt_end");
+    const endCalls = pi.appendEntry.mock.calls
+      .filter(([customType]: any[]) => customType === "scheduled_prompt_end")
+      .map(([, data]: any[]) => data);
     expect(endCalls).toHaveLength(2);
     const [failedEnd, successEnd] = endCalls;
-    expect(failedEnd.details.jobId).toBe("cron-1");
-    expect(successEnd.details.jobId).toBe("cron-1");
-    expect(failedEnd.details.runId).toBeTruthy();
-    expect(successEnd.details.runId).toBeTruthy();
-    expect(failedEnd.details.runId).not.toBe(successEnd.details.runId);
+    expect(failedEnd.jobId).toBe("cron-1");
+    expect(successEnd.jobId).toBe("cron-1");
+    expect(failedEnd.runId).toBeTruthy();
+    expect(successEnd.runId).toBeTruthy();
+    expect(failedEnd.runId).not.toBe(successEnd.runId);
     // The failure notification's own replay link must point at its own runId.
-    const failedBodyText = Array.isArray(failedEnd.content) ? failedEnd.content[0]?.text ?? "" : "";
-    expect(failedBodyText).toContain(`replay ${failedEnd.details.runId}`);
+    expect(failedEnd.text).toContain(`replay ${failedEnd.runId}`);
   });
 });
 
@@ -2916,8 +2908,8 @@ describe("stop({ reason }) preserves dedicated subprocesses across session repla
 
     const { resolveExec } = await startHangingDedicatedJob(storage, pi, scheduler, job.id);
 
-    // Snapshot how many sendMessage calls happened during the begin notify.
-    const sendCallsBeforeStop = pi.sendMessage.mock.calls.length;
+    // Snapshot how many notifications happened during the begin notify.
+    const sendCallsBeforeStop = pi.appendEntry.mock.calls.length;
 
     (scheduler as any).stop({ reason: "new" });
 
@@ -2943,8 +2935,8 @@ describe("stop({ reason }) preserves dedicated subprocesses across session repla
     expect(record.status).toBe("success");
     expect(record.output).toContain("done");
 
-    // notify("scheduled_prompt_end") is suppressed: no NEW sendMessage after stop.
-    expect(pi.sendMessage.mock.calls.length).toBe(sendCallsBeforeStop);
+    // notify("scheduled_prompt_end") is suppressed: no NEW notification after stop.
+    expect(pi.appendEntry.mock.calls.length).toBe(sendCallsBeforeStop);
   });
 
   it("a fresh scheduler started against the same storage does NOT double-fire a job already in-flight from the prior instance", async () => {
@@ -3271,7 +3263,7 @@ describe("notify emits unconditionally (silent-park regression)", () => {
     expect(opts?.deliverAs).not.toBe("nextTurn");
   });
 
-  it("command_end emits via sendMessage when no targetContext, also without nextTurn", async () => {
+  it("command_end emits as a session entry when no targetContext, never as an agent message", async () => {
     const job = makeCommandJob({ id: "cmd-B", targetContext: undefined });
     const storage = makeMockStorage([job]);
     const pi = makeMockPi();
@@ -3283,12 +3275,33 @@ describe("notify emits unconditionally (silent-park regression)", () => {
     await executeJob(scheduler, job);
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
+    const commandEndCall = pi.appendEntry.mock.calls.find(
+      ([customType]: any[]) => customType === "scheduled_prompt_command_end"
+    );
+    expect(commandEndCall).toBeDefined();
+    expect(commandEndCall![1]?.stdout).toBe("hello");
+    // Never an agent message: a custom message becomes a role:"user" message in
+    // LLM context and gets steered into a live turn.
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("falls back to sendMessage on pi builds without appendEntry", async () => {
+    // appendEntry is newer surface; older hosts must keep getting notifications
+    // rather than silently dropping them.
+    const job = makeCommandJob({ id: "cmd-C", targetContext: undefined });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi() as any;
+    delete pi.appendEntry;
+    pi.exec.mockResolvedValue({ stdout: "hello\n", stderr: "", code: 0, killed: false });
+
+    const scheduler = makeScheduler(storage, pi);
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
     const commandEndCall = pi.sendMessage.mock.calls.find(
       ([msg]: any[]) => msg?.customType === "scheduled_prompt_command_end"
     );
     expect(commandEndCall).toBeDefined();
-    const opts = commandEndCall![1];
-    expect(opts?.deliverAs).not.toBe("nextTurn");
   });
 
   it("dedicated begin/end emit without deliverAs even when agentRunning is true", async () => {
@@ -3957,7 +3970,7 @@ describe("session replacement: a retired scheduler never touches its stale pi", 
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(piA.exec).toHaveBeenCalledTimes(1);
 
-    const sendCallsBeforeStop = piA.sendMessage.mock.calls.length;
+    const sendCallsBeforeStop = piA.appendEntry.mock.calls.length;
     (schedulerA as any).stop({ reason: "new" });
 
     hung.resolve(SUCCESS_PAYLOAD);
@@ -3968,7 +3981,7 @@ describe("session replacement: a retired scheduler never touches its stale pi", 
     expect((schedulerA as any).intervals.size).toBe(0);
     expect((schedulerA as any).retries.size).toBe(0);
     expect(piA.exec).toHaveBeenCalledTimes(1);
-    expect(piA.sendMessage.mock.calls.length).toBe(sendCallsBeforeStop);
+    expect(piA.appendEntry.mock.calls.length).toBe(sendCallsBeforeStop);
 
     // And nothing fires later either — covers both the re-armed cron timer and a
     // leaked 10-minute retry timer.

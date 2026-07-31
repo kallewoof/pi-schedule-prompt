@@ -10,9 +10,10 @@
  */
 
 import * as fs from "fs";
-import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, Theme } from "@mariozechner/pi-coding-agent";
 import { getMarkdownTheme } from "@mariozechner/pi-coding-agent";
 import type { CronJob, RunOutputBlock, RunRecord, SessionShutdownReason } from "./types.js";
+import type { Component } from "@mariozechner/pi-tui";
 import { Key } from "@mariozechner/pi-tui";
 import { Container, Markdown, Text } from "@mariozechner/pi-tui";
 import { CronStorage } from "./storage.js";
@@ -184,6 +185,44 @@ export function formatReplayRecord(record: RunRecord): string {
     `Started: ${start}`,
     `Ended:   ${end}`,
   ].join("\n");
+}
+
+/**
+ * Payloads for the three subprocess status readouts. Emitted as the `data` of a
+ * custom entry on the bound session, or as the `details` of a custom message on
+ * the cross-context RPC path — one shared renderer handles both. `text` is the
+ * plain-text form the scheduler also carries so the session file stays legible;
+ * the renderers build from the structured fields instead.
+ */
+export interface BeginDetails {
+  jobId: string;
+  jobName: string;
+  prompt: string;
+  startTime?: string;
+  text?: string;
+}
+
+export interface EndDetails {
+  jobId: string;
+  runId?: string;
+  jobName: string;
+  failureHint?: string;
+  startTime?: string;
+  endTime?: string;
+  text?: string;
+}
+
+export interface CommandEndDetails {
+  jobId: string;
+  jobName: string;
+  status: "success" | "error";
+  exitCode: number | null;
+  killed: boolean;
+  stdout: string;
+  stderr: string;
+  startTime?: string;
+  endTime?: string;
+  text?: string;
 }
 
 /**
@@ -715,10 +754,26 @@ export default async function (pi: ExtensionAPI) {
     );
   });
 
-  pi.registerMessageRenderer("scheduled_prompt_begin", (message, _options, theme) => {
-    const details = message.details as
-      | { jobId: string; jobName: string; prompt: string; startTime?: string }
-      | undefined;
+  // The three subprocess status readouts below are emitted as custom *entries*
+  // (pi.appendEntry) on the bound session and as custom *messages* only on the
+  // cross-context RPC path — see CronScheduler.notifyJobStatus() for why. Both
+  // renderer kinds are registered against one shared builder per type: entries so
+  // the live path renders, messages so cross-context sends and sessions recorded
+  // before the switch still render instead of falling back to raw text.
+  // Entry payload arrives as `entry.data`, message payload as `message.details`.
+  const registerStatusRenderer = <T>(
+    customType: string,
+    build: (details: T | undefined, theme: Theme) => Component
+  ) => {
+    pi.registerMessageRenderer(customType, (message, _options, theme) =>
+      build(message.details as T | undefined, theme)
+    );
+    pi.registerEntryRenderer(customType, (entry, _options, theme) =>
+      build(entry.data as T | undefined, theme)
+    );
+  };
+
+  registerStatusRenderer<BeginDetails>("scheduled_prompt_begin", (details, theme) => {
     const ts = details?.startTime ? formatLocalDateTime(new Date(details.startTime)) : "";
     return new Text(
       theme.fg("accent", `⏳ [Scheduled Prompt] Processing begins: ${details?.jobName ?? "Unknown"}`) +
@@ -729,17 +784,7 @@ export default async function (pi: ExtensionAPI) {
     );
   });
 
-  pi.registerMessageRenderer("scheduled_prompt_end", (message, _options, theme) => {
-    const details = message.details as
-      | {
-          jobId: string;
-          runId?: string;
-          jobName: string;
-          failureHint?: string;
-          startTime?: string;
-          endTime?: string;
-        }
-      | undefined;
+  registerStatusRenderer<EndDetails>("scheduled_prompt_end", (details, theme) => {
     const container = new Container();
     const headColor = details?.failureHint ? "warning" : "success";
     const headIcon = details?.failureHint ? "⚠" : "✓";
@@ -769,20 +814,7 @@ export default async function (pi: ExtensionAPI) {
     return container;
   });
 
-  pi.registerMessageRenderer("scheduled_prompt_command_end", (message, _options, theme) => {
-    const details = message.details as
-      | {
-          jobId: string;
-          jobName: string;
-          status: "success" | "error";
-          exitCode: number | null;
-          killed: boolean;
-          stdout: string;
-          stderr: string;
-          startTime?: string;
-          endTime?: string;
-        }
-      | undefined;
+  registerStatusRenderer<CommandEndDetails>("scheduled_prompt_command_end", (details, theme) => {
     const container = new Container();
     const success = details?.status === "success";
     const icon = success ? theme.fg("success", "$") : theme.fg("error", "✗");

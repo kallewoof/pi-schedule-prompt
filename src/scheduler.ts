@@ -1746,6 +1746,98 @@ export class CronScheduler {
     }
   }
 
+  /**
+   * Emit a subprocess-job status readout (begin / end / command_end) to the user.
+   *
+   * These are pure status about a child process the host agent plays no part in.
+   * They must be *shown* without ever becoming something the agent answers.
+   *
+   * That distinction is why the bound-session path uses `pi.appendEntry` rather
+   * than `pi.sendMessage`. A custom *message* is an agent message: pi-mono's
+   * `convertToLlm` maps every `role: "custom"` entry to a plain `role: "user"`
+   * message (no marker, no `excludeFromContext` — that flag exists only for
+   * bashExecution), and `sendCustomMessage` routes it to `agent.steer()` whenever
+   * the agent happens to be streaming. The agent loop then drains the steering
+   * queue after the turn and keeps looping because a pending message is present —
+   * so "[Scheduled Prompt] Processing ended." arrived as a user turn and the agent
+   * dutifully replied to it. Neither `display` nor `triggerTurn` prevents that:
+   * the first only controls rendering, the second only controls starting a *new*
+   * turn while idle.
+   *
+   * A custom *entry* is a session entry, not an agent message. `appendEntry` never
+   * touches `agent.state.messages`, so it can't reach the LLM context or the
+   * steering queue, and the TUI splices it in ahead of the streaming component —
+   * it renders inline mid-turn instead of being parked. (That parking is what ruled
+   * out `deliverAs: "nextTurn"`, the previous candidate fix: pi-mono holds those in
+   * `_pendingNextTurnMessages` and emits nothing until the next user prompt drains
+   * the queue, so with a sticky-true agentRunning every reminder vanished silently.)
+   *
+   * Known gap: `appendEntry` has no `...ToContext` variant, and rpc-mode ignores
+   * the `entry_appended` event entirely — only interactive-mode renders entries.
+   * So jobs targeting another RPC context (the Signal bridge path) must keep using
+   * `sendMessageToContext`, and remain subject to the steering behaviour above.
+   */
+  private notifyJobStatus(
+    job: CronJob,
+    customType: string,
+    text: string,
+    details: Record<string, unknown>
+  ): void {
+    // If the scheduler was stopped (e.g. by session_shutdown during /new) while a
+    // subprocess was past its `await exec(...)`, the captured `pi` has been
+    // invalidated by pi-mono and the send would throw a stale-ctx error. The new
+    // session shouldn't receive notifications about the prior session's runs
+    // anyway, so drop them.
+    if (this.stopped) return;
+
+    const piAny = this.pi as any;
+    const notifyToContext =
+      Boolean(job.targetContext) && typeof piAny.sendMessageToContext === "function";
+    const target = notifyToContext ? job.targetContext : "<bound-session>";
+    console.log(
+      `[scheduler] notify emit customType=${customType} jobId=${job.id} target=${target}`
+    );
+
+    try {
+      if (notifyToContext) {
+        piAny.sendMessageToContext(job.targetContext, {
+          customType,
+          content: [{ type: "text" as const, text }],
+          display: true,
+          details,
+        });
+      } else if (typeof piAny.appendEntry === "function") {
+        // `text` is carried alongside the details so the persisted session file
+        // stays legible on its own; the entry renderer builds from the details.
+        piAny.appendEntry(customType, { ...details, text });
+      } else {
+        // Older pi builds without appendEntry: fall back to the message path.
+        this.pi.sendMessage({
+          customType,
+          content: [{ type: "text" as const, text }],
+          display: true,
+          details,
+        });
+      }
+    } catch (err) {
+      // Defense in depth: if the ctx went stale between the `stopped` check and
+      // the send (or pi-mono invalidates without firing session_shutdown first),
+      // don't propagate — it would surface as an uncaught exception from the cron
+      // tick.
+      const message = err instanceof Error ? err.message : String(err);
+      if (isStaleCtxError(err)) {
+        console.warn(
+          `[scheduler] notify dropped (stale ctx) customType=${customType} jobId=${job.id}`
+        );
+        return;
+      }
+      console.warn(
+        `[scheduler] notify threw customType=${customType} jobId=${job.id}: ${message}`
+      );
+      throw err;
+    }
+  }
+
   private async executeDedicatedJob(job: CronJob): Promise<void> {
     // Cross-instance dedup: if a prior scheduler already has this job in
     // flight (e.g. survived a /new), don't fire a duplicate subprocess.
@@ -1767,71 +1859,15 @@ export class CronScheduler {
       startTime,
     });
 
-    const piAny = this.pi as any;
-    const notifyToContext =
-      job.targetContext &&
-      typeof piAny.sendMessageToContext === "function";
-
     // Dedicated-job begin/end notifications must NEVER feed the running agent
     // the dedicated job's prompt — otherwise the host agent picks it up and
     // re-runs the same workflow, defeating the entire point of dedicated context.
-    // That risk is structurally mitigated: the prompt is kept out of
-    // `content[0].text` and exposed only via `details.prompt` (the renderer
-    // reads from details). With that invariant in place, sending opts={} is
-    // safe even when the agent is streaming — at worst `agent.steer()` injects
-    // a short status notification into the active turn.
-    //
-    // We previously gated this on `this.agentRunning` and used `deliverAs:
-    // "nextTurn"` while a turn was in flight. That was an over-rotation: the
-    // `nextTurn` branch in pi-mono's sendCustomMessage pushes into
-    // `_pendingNextTurnMessages` and emits nothing until the next user prompt
-    // drains the queue. `this.agentRunning` can be sticky-true (overflow
-    // recovery suppresses `agent_end`; a stale scheduler binding never sees
-    // its session's agent_start/end). When stuck, every notification was
-    // silently parked — so e.g. command-mode reminders never reached the
-    // Signal bridge despite the bash command running successfully. Silent
-    // parking is strictly worse than incidental steering for status messages.
-    const notify = (customType: string, text: string, details: Record<string, unknown>) => {
-      // If the scheduler was stopped (e.g. by session_shutdown during /new) while
-      // a dedicated subprocess was past its `await exec(...)`, the captured `pi`
-      // has been invalidated by pi-mono and sendMessage would throw a stale-ctx
-      // error. The new session shouldn't receive notifications about the prior
-      // session's runs anyway, so drop them.
-      if (this.stopped) return;
-      const msg = {
-        customType,
-        content: [{ type: "text" as const, text }],
-        display: true,
-        details,
-      };
-      const target = notifyToContext ? job.targetContext : "<bound-session>";
-      console.log(
-        `[scheduler] notify emit customType=${customType} jobId=${job.id} target=${target}`
-      );
-      try {
-        if (notifyToContext) {
-          piAny.sendMessageToContext(job.targetContext, msg);
-        } else {
-          this.pi.sendMessage(msg);
-        }
-      } catch (err) {
-        // Defense in depth: if the ctx went stale between the `stopped` check
-        // and the send (or pi-mono invalidates without firing session_shutdown
-        // first), don't propagate — it would surface as an uncaught exception
-        // from the cron tick.
-        const message = err instanceof Error ? err.message : String(err);
-        if (isStaleCtxError(err)) {
-          console.warn(
-            `[scheduler] notify dropped (stale ctx) customType=${customType} jobId=${job.id}`
-          );
-          return;
-        }
-        console.warn(
-          `[scheduler] notify threw customType=${customType} jobId=${job.id}: ${message}`
-        );
-        throw err;
-      }
-    };
+    // Two invariants keep that true: the prompt is kept out of `content[0].text`
+    // and exposed only via `details.prompt` (the renderer reads from details),
+    // and notifyJobStatus() delivers via `appendEntry` on the bound session so
+    // nothing here enters the agent's message list at all. See notifyJobStatus().
+    const notify = (customType: string, text: string, details: Record<string, unknown>) =>
+      this.notifyJobStatus(job, customType, text, details);
 
     notify(
       "scheduled_prompt_begin",
@@ -2027,58 +2063,14 @@ export class CronScheduler {
       startTime,
     });
 
-    const piAny = this.pi as any;
-    const notifyToContext =
-      job.targetContext &&
-      typeof piAny.sendMessageToContext === "function";
-
-    // command_end carries the captured stdout/stderr of the bash run and is
-    // the ONLY way the user (or the Signal bridge) ever learns the command
-    // produced output. Emit immediately with no opts.
-    //
-    // We must NOT pass `deliverAs: "nextTurn"`, even when an agent turn is in
-    // flight: that branch in pi-mono's sendCustomMessage pushes into
-    // `_pendingNextTurnMessages` and emits nothing until the next user prompt
-    // drains the queue. Command-mode jobs run independently of any agent
-    // turn — if no one prompts the agent before the next command fires, the
-    // queued notification sits invisibly forever and the user never sees
-    // their reminder. Confirmed in prod: `agentRunning` can be sticky-true
-    // (overflow recovery suppresses `agent_end`; a stale scheduler binding
-    // never receives its session's agent_start/end), and once stuck every
-    // subsequent command_end was silently parked. Silent parking is strictly
-    // worse than incidental steering for status-only messages.
-    const notify = (customType: string, text: string, details: Record<string, unknown>) => {
-      if (this.stopped) return;
-      const msg = {
-        customType,
-        content: [{ type: "text" as const, text }],
-        display: true,
-        details,
-      };
-      const target = notifyToContext ? job.targetContext : "<bound-session>";
-      console.log(
-        `[scheduler] notify emit customType=${customType} jobId=${job.id} target=${target}`
-      );
-      try {
-        if (notifyToContext) {
-          piAny.sendMessageToContext(job.targetContext, msg);
-        } else {
-          this.pi.sendMessage(msg);
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        if (isStaleCtxError(err)) {
-          console.warn(
-            `[scheduler] notify dropped (stale ctx) customType=${customType} jobId=${job.id}`
-          );
-          return;
-        }
-        console.warn(
-          `[scheduler] notify threw customType=${customType} jobId=${job.id}: ${message}`
-        );
-        throw err;
-      }
-    };
+    // command_end carries the captured stdout/stderr of the bash run and is the
+    // ONLY way the user (or the Signal bridge) ever learns the command produced
+    // output — so it must be emitted immediately and unconditionally, never
+    // queued behind an agent turn that may never come. notifyJobStatus() delivers
+    // it as a session entry on the bound session, which renders inline even while
+    // the agent is streaming and never enters LLM context. See notifyJobStatus().
+    const notify = (customType: string, text: string, details: Record<string, unknown>) =>
+      this.notifyJobStatus(job, customType, text, details);
 
     // No begin notification for command jobs — they're typically short and
     // the running state is already visible in the widget (status: running)
