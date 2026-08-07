@@ -3263,6 +3263,50 @@ describe("notify emits unconditionally (silent-park regression)", () => {
     expect(opts?.deliverAs).not.toBe("nextTurn");
   });
 
+  // Second production incident, same symptom, different mechanism: a
+  // context-targeted command_end fired while the target session was mid-turn.
+  // pi steers such a message into the agent instead of emitting the
+  // message_start/message_end pair the RPC client reads, so the Signal bridge
+  // never saw the reminder — 3 of 15 fires were lost this way.
+  it("parks a context-targeted command_end while the target session is busy, then delivers it once idle", async () => {
+    const job = makeCommandJob({ id: "cmd-D", targetContext: "+alice" });
+    const storage = makeMockStorage([job]);
+    let idle = false;
+    const pi = {
+      ...makeMockPi(),
+      isIdle: () => idle,
+      sendMessageToContext: vi.fn(),
+      sendUserMessageToContext: vi.fn(),
+    };
+    (pi.exec as any).mockResolvedValue({
+      stdout: "don't forget\n",
+      stderr: "",
+      code: 0,
+      killed: false,
+    });
+
+    const scheduler = makeScheduler(storage, pi as any);
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    const findCommandEnd = () =>
+      pi.sendMessageToContext.mock.calls.find(
+        ([, msg]: any[]) => msg?.customType === "scheduled_prompt_command_end"
+      );
+
+    // Busy: sending now would lose it, so nothing must go out yet.
+    expect(findCommandEnd()).toBeUndefined();
+
+    idle = true;
+    scheduler.notifyAgentSettled();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const call = findCommandEnd();
+    expect(call).toBeDefined();
+    expect(call![0]).toBe("+alice");
+    expect(JSON.stringify(call![1].content)).toContain("don't forget");
+  });
+
   it("command_end emits as a session entry when no targetContext, never as an agent message", async () => {
     const job = makeCommandJob({ id: "cmd-B", targetContext: undefined });
     const storage = makeMockStorage([job]);

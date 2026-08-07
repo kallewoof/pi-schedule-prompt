@@ -261,6 +261,17 @@ export class CronScheduler {
   /** Jobs and retries deferred while retrying=true. Processed FIFO after retry resolves. */
   private deferredActions: DeferredAction[] = [];
   /**
+   * Context-targeted notifications parked because the target session was mid-turn
+   * when the job finished. Delivered FIFO once the turn settles — see
+   * notifyJobStatus for why sending them mid-turn loses them.
+   */
+  private pendingNotifications: Array<{
+    job: CronJob;
+    customType: string;
+    text: string;
+    details: Record<string, unknown>;
+  }> = [];
+  /**
    * True between sendUserMessage and the corresponding agent_end notification.
    * Set synchronously (before any await) in executeJobIfLeader to prevent concurrent sends
    * racing through the gate before the first one registers its in-flight state.
@@ -619,6 +630,10 @@ export class CronScheduler {
     this.retrying = false;
     this.retryingJobId = null;
     this.deferredActions = [];
+    // Parked notifications belong to the prior session's runs; the new session
+    // should not receive them (same rationale as the `stopped` check in
+    // notifyJobStatus).
+    this.pendingNotifications = [];
     this.sending = false;
     this.agentRunning = false;
     this.currentTurnIsScheduled = true;
@@ -1370,6 +1385,28 @@ export class CronScheduler {
     if ((cleared || gateFree) && this.deferredActions.length > 0) {
       this.processNextDeferred();
     }
+    // Backstop for notifications parked by notifyJobStatus: a turn that ends
+    // without reaching processTurnEnd (missed agent_end, session swap) would
+    // otherwise strand them forever.
+    this.drainPendingNotifications();
+  }
+
+  /**
+   * Deliver notifications parked while the target session was mid-turn. No-op
+   * until pi authoritatively reports idle, so a drain that fires during a turn
+   * re-parks nothing and simply waits for the next one.
+   */
+  private drainPendingNotifications(): void {
+    if (this.stopped || this.pendingNotifications.length === 0) return;
+    if (this.piReportsIdle() === false) return;
+    const queued = this.pendingNotifications;
+    this.pendingNotifications = [];
+    for (const n of queued) {
+      console.log(
+        `[scheduler] notify resumed (agent idle) customType=${n.customType} jobId=${n.job.id}`
+      );
+      this.deliverNotification(n.job, n.customType, n.text, n.details);
+    }
   }
 
   private async executeJobIfLeader(job: CronJob): Promise<void> {
@@ -1797,6 +1834,41 @@ export class CronScheduler {
     console.log(
       `[scheduler] notify emit customType=${customType} jobId=${job.id} target=${target}`
     );
+
+    // A context-targeted notification only reaches the RPC client as the
+    // message_start/message_end pair pi emits when the target session is idle.
+    // Fire it mid-turn and pi steers it into the agent instead: it surfaces late
+    // if the turn carries it, and not at all if the run is already unwinding —
+    // which is how command-mode reminders (`command=true`, e.g. `echo`) bound for
+    // the Signal bridge went missing. Park it and deliver once the turn settles.
+    // piReportsIdle() is undefined on runtimes without isIdle; only an explicit
+    // `false` defers, so legacy behaviour is unchanged.
+    if (notifyToContext && this.piReportsIdle() === false) {
+      this.pendingNotifications.push({ job, customType, text, details });
+      console.log(
+        `[scheduler] notify deferred (agent busy) customType=${customType} jobId=${job.id} target=${target}`
+      );
+      return;
+    }
+
+    this.deliverNotification(job, customType, text, details);
+  }
+
+  /**
+   * Deliver a notification that has already cleared the busy check in
+   * notifyJobStatus (or was parked by it and drained once the turn settled).
+   */
+  private deliverNotification(
+    job: CronJob,
+    customType: string,
+    text: string,
+    details: Record<string, unknown>
+  ): void {
+    if (this.stopped) return;
+
+    const piAny = this.pi as any;
+    const notifyToContext =
+      Boolean(job.targetContext) && typeof piAny.sendMessageToContext === "function";
 
     try {
       if (notifyToContext) {
@@ -2308,6 +2380,12 @@ export class CronScheduler {
   private advanceAfterTurn(): void {
     this.processNextDeferred();
     this.drainSubprocessQueue();
+    // Next macrotask, for the same reason processNextDeferred defers: this can
+    // run from inside notifyAgentEnd while pi is still emitting, so isStreaming
+    // has not cleared yet and drainPendingNotifications would see "busy" and
+    // no-op. The queue survives either way — recoverDeferredIfIdle is the
+    // backstop — but draining promptly is the point.
+    setTimeout(() => this.drainPendingNotifications(), 0);
   }
 
   private processNextDeferred(): void {
