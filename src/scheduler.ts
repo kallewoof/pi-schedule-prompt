@@ -1843,7 +1843,7 @@ export class CronScheduler {
     // the Signal bridge went missing. Park it and deliver once the turn settles.
     // piReportsIdle() is undefined on runtimes without isIdle; only an explicit
     // `false` defers, so legacy behaviour is unchanged.
-    if (notifyToContext && this.piReportsIdle() === false) {
+    if ((notifyToContext || this.targetIsOwnSession(job)) && this.piReportsIdle() === false) {
       this.pendingNotifications.push({ job, customType, text, details });
       console.log(
         `[scheduler] notify deferred (agent busy) customType=${customType} jobId=${job.id} target=${target}`
@@ -1852,6 +1852,24 @@ export class CronScheduler {
     }
 
     this.deliverNotification(job, customType, text, details);
+  }
+
+  /**
+   * Whether this job's target context is the session we are running in. Job
+   * `targetContext` is captured from `ctx.context` when the job is created, and
+   * `pi.getSessionName()` returns that same name for a context session, so the
+   * two match for every job created in this session. Returns false on runtimes
+   * without getSessionName, preserving the previous routing.
+   */
+  private targetIsOwnSession(job: CronJob): boolean {
+    if (!job.targetContext) return false;
+    const fn = (this.pi as { getSessionName?: () => string | undefined }).getSessionName;
+    if (typeof fn !== "function") return false;
+    try {
+      return fn.call(this.pi) === job.targetContext;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1871,7 +1889,23 @@ export class CronScheduler {
       Boolean(job.targetContext) && typeof piAny.sendMessageToContext === "function";
 
     try {
-      if (notifyToContext) {
+      if (this.targetIsOwnSession(job)) {
+        // The job was created in this very session (targetContext is captured
+        // from ctx.context at creation), so there is nothing to route: emit here
+        // and pi tags the event with this session's context name, which is what
+        // the RPC client keys on. Preferred over sendMessageToContext because
+        // that handler is only bound in some modes and its ExtensionAPI wrapper
+        // returns void either way — an unbound runtime swallows the send with no
+        // error, which is exactly how command-mode reminders went missing. The
+        // scheduled-prompt path has always had this same-session fallback; the
+        // notify path did not.
+        this.pi.sendMessage({
+          customType,
+          content: [{ type: "text" as const, text }],
+          display: true,
+          details,
+        });
+      } else if (notifyToContext) {
         piAny.sendMessageToContext(job.targetContext, {
           customType,
           content: [{ type: "text" as const, text }],

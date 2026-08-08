@@ -3263,6 +3263,41 @@ describe("notify emits unconditionally (silent-park regression)", () => {
     expect(opts?.deliverAs).not.toBe("nextTurn");
   });
 
+  // Third production incident, and the one that actually explains the missing
+  // reminders: pi's loader exposes sendMessageToContext as an always-present
+  // wrapper that returns void, but only binds the underlying handler in some
+  // modes. Feature-detecting with `typeof === "function"` therefore passes even
+  // when the send is a no-op, and the notification vanished with no error. When
+  // the job's target is this very session there is nothing to route, so emit
+  // locally — the path scheduled prompts have always fallen back to.
+  it("delivers a command_end for its own context through the session, not the routing handler", async () => {
+    const job = makeCommandJob({ id: "cmd-E", targetContext: "+alice" });
+    const storage = makeMockStorage([job]);
+    const pi = {
+      ...makeMockPi(),
+      getSessionName: () => "+alice",
+      // Present but unbound underneath — exactly the production shape.
+      sendMessageToContext: vi.fn(),
+    };
+    (pi.exec as any).mockResolvedValue({
+      stdout: "departure\n",
+      stderr: "",
+      code: 0,
+      killed: false,
+    });
+
+    const scheduler = makeScheduler(storage, pi as any);
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    expect(pi.sendMessageToContext).not.toHaveBeenCalled();
+    const sent = pi.sendMessage.mock.calls.find(
+      ([msg]: any[]) => msg?.customType === "scheduled_prompt_command_end"
+    );
+    expect(sent).toBeDefined();
+    expect(JSON.stringify(sent![0].content)).toContain("departure");
+  });
+
   // Second production incident, same symptom, different mechanism: a
   // context-targeted command_end fired while the target session was mid-turn.
   // pi steers such a message into the agent instead of emitting the
