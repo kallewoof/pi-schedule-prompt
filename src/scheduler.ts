@@ -1519,8 +1519,16 @@ export class CronScheduler {
       const wrappedPrompt = `This is an automated scheduled prompt. Interpret and execute the following directly — phrases like "remind me" mean perform the action now, not schedule another reminder:\n\n${job.prompt}`;
 
       const piAny = this.pi as any;
+      // When the job's target is this very session there is nothing to route, so
+      // prefer the local send. The *ToContext wrappers are always present on the
+      // ExtensionAPI and return void, but the underlying handlers are only bound
+      // in some modes — so `typeof === "function"` passes even when the call is a
+      // silent no-op, and the whole scheduled turn disappears with no error. That
+      // is what stopped daily prompts firing (`[extensions]
+      // sendUserMessageToContext(…) dropped: not bound by this mode`).
       const useContext =
         job.targetContext &&
+        !this.targetIsOwnSession(job) &&
         typeof piAny.sendMessageToContext === "function" &&
         typeof piAny.sendUserMessageToContext === "function";
 

@@ -3215,6 +3215,53 @@ describe("subprocess slot recovery (stuck-slot regression)", () => {
   });
 });
 
+describe("own-session routing (unbound *ToContext regression)", () => {
+  // The *ToContext wrappers are always present on the ExtensionAPI and return
+  // void, but the underlying handlers are only bound in some modes — so
+  // `typeof === "function"` passes even when the send is a silent no-op. That
+  // swallowed daily scheduled prompts for three days: the job executed, storage
+  // updated, and the turn never started. When the target is this very session
+  // there is nothing to route, so send locally.
+  it("sends a prompt job for its own context through the session, not the routing handler", async () => {
+    const job = makeJob({ id: "own-ctx", targetContext: "+alice" });
+    const storage = makeMockStorage([job]);
+    const pi = {
+      ...makeMockPi(),
+      getSessionName: () => "+alice",
+      // Present but unbound underneath — the production shape.
+      sendMessageToContext: vi.fn(),
+      sendUserMessageToContext: vi.fn(),
+    };
+
+    const scheduler = makeScheduler(storage, pi as any);
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    expect(pi.sendUserMessageToContext).not.toHaveBeenCalled();
+    expect(pi.sendMessageToContext).not.toHaveBeenCalled();
+    expect(pi.sendUserMessage).toHaveBeenCalled();
+  });
+
+  // A target that genuinely belongs to another session must still route.
+  it("routes a prompt job for a different context through the routing handler", async () => {
+    const job = makeJob({ id: "other-ctx", targetContext: "+bob" });
+    const storage = makeMockStorage([job]);
+    const pi = {
+      ...makeMockPi(),
+      getSessionName: () => "+alice",
+      sendMessageToContext: vi.fn(),
+      sendUserMessageToContext: vi.fn(),
+    };
+
+    const scheduler = makeScheduler(storage, pi as any);
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    expect(pi.sendUserMessageToContext).toHaveBeenCalled();
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+  });
+});
+
 describe("notify emits unconditionally (silent-park regression)", () => {
   // Regression for the production incident where command-mode scheduled prompts
   // ran successfully (storage updated, run record captured) but never reached
