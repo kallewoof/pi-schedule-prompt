@@ -2045,7 +2045,7 @@ describe("start(): recovers stale 'running' jobs whose owner died", () => {
   it("resets a job whose runStartedAt predates the max run window even if runnerPid is alive (pid-recycling backstop)", async () => {
     const job = makeRunningCron({
       runnerPid: process.pid, // alive, but the run started too long ago to be real
-      runStartedAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+      runStartedAt: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString(),
     });
     const storage = makeMockStorage([job]);
     const pi = makeMockPi();
@@ -2652,15 +2652,15 @@ describe("detectFailureHint", () => {
   });
 
   it("flags subprocess timeout when killed=true and duration is at the real timeout threshold", () => {
-    const out = "[exit=0 killed=true duration=3605s]\n\n[user]\nlong prompt";
-    expect(detectFailureHint(out)).toMatch(/hit the 60-minute timeout/);
+    const out = "[exit=0 killed=true duration=7205s]\n\n[user]\nlong prompt";
+    expect(detectFailureHint(out)).toMatch(/hit the 120-minute timeout/);
   });
 
-  it("does NOT blame the 60-minute timeout when killed=true but duration is far short of it", () => {
+  it("does NOT blame the 120-minute timeout when killed=true but duration is far short of it", () => {
     const out = "[exit=0 killed=true duration=1200s]\n\n[user]\nshort prompt";
     const hint = detectFailureHint(out);
-    expect(hint).toMatch(/well short of the 60-minute timeout/);
-    expect(hint).not.toMatch(/hit the 60-minute timeout/);
+    expect(hint).toMatch(/well short of the 120-minute timeout/);
+    expect(hint).not.toMatch(/hit the 120-minute timeout/);
   });
 
   it("blames the output cap, not the timeout, when truncated=true", () => {
@@ -3203,7 +3203,7 @@ describe("subprocess slot recovery (stuck-slot regression)", () => {
     // Past the threshold (exec timeout + grace), the sweep evicts A and the slot
     // is recoverable: B finally dispatches. Threshold tracks DEDICATED_JOB_TIMEOUT_MS
     // (60m) + SUBPROCESS grace (2m), so advance past 62m.
-    await vi.advanceTimersByTimeAsync(60 * 60 * 1000 + 3 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000 + 3 * 60 * 1000);
     scheduler.sweepStaleSubprocesses();
     for (let i = 0; i < 20; i++) await Promise.resolve();
 

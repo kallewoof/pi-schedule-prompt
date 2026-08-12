@@ -8,7 +8,7 @@ import type { CronStorage } from "./storage.js";
 import { execSubprocess, resolvePiInvocation, type ExecFn } from "./exec.js";
 
 const GUARANTEED_RETRY_DELAY_MS = 10 * 60 * 1000;
-const DEDICATED_JOB_TIMEOUT_MS = 60 * 60 * 1000;
+const DEDICATED_JOB_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MIN = DEDICATED_JOB_TIMEOUT_MS / 60_000;
 
 /**
