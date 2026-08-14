@@ -10,7 +10,7 @@
  */
 
 import * as fs from "fs";
-import type { ExtensionAPI, Theme } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ReplacedSessionContext, Theme } from "@mariozechner/pi-coding-agent";
 import { getMarkdownTheme } from "@mariozechner/pi-coding-agent";
 import type { CronJob, RunOutputBlock, RunRecord, SessionShutdownReason } from "./types.js";
 import type { Component } from "@mariozechner/pi-tui";
@@ -579,9 +579,18 @@ export async function handleEnter(
   storage.acknowledgeRun(record.id);
   refresh(ctx);
   const name = `${record.jobName} (${formatLocalDateTime(new Date(record.startTime))})`;
+  // Name the replacement session so it is identifiable in `pi --resume`. Typed (not `any`)
+  // on purpose: this callback used to call a method ReplacedSessionContext never had, and
+  // because a throw here propagates out of switchSession — which pi treats as a fatal runtime
+  // error and exits the process — `enter` silently killed pi. Keep both guards: the type so
+  // the mistake can't recur, the catch so nothing cosmetic can ever take the process down.
   const result = await ctx.switchSession(enterPath, {
-    withSession: async (sctx: any) => {
-      sctx.setSessionName(name);
+    withSession: async (sctx: ReplacedSessionContext) => {
+      try {
+        sctx.setSessionName(name);
+      } catch {
+        // Naming is cosmetic — the switch has already happened. Leave it unnamed.
+      }
     },
   });
   if (result?.cancelled) {

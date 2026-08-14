@@ -23,6 +23,7 @@ import {
 } from "./index.js";
 import { promoteSessionToResumable } from "./scheduler.js";
 import { initTheme } from "@mariozechner/pi-coding-agent";
+import type { ReplacedSessionContext } from "@mariozechner/pi-coding-agent";
 import type { CronJob, RunRecord, SessionShutdownReason } from "./types.js";
 
 function makeJob(overrides: Partial<CronJob> = {}): CronJob {
@@ -533,6 +534,20 @@ describe("handleEnter session promotion", () => {
     };
   }
 
+  /**
+   * Stand-in for the ReplacedSessionContext pi hands to `withSession`, covering the slice
+   * handleEnter touches. The Pick<> below is load-bearing: it stops compiling if pi ever
+   * drops or renames setSessionName. The original version of this fixture invented the
+   * method outright, so it kept passing for two months while the real call threw a
+   * TypeError that pi converted into a silent process.exit(1).
+   */
+  function makeReplacedSessionContext() {
+    const setSessionName = vi.fn();
+    const shape: Pick<ReplacedSessionContext, "setSessionName"> = { setSessionName };
+    void shape;
+    return { setSessionName };
+  }
+
   it("promotes the session, repoints the record, and switches to the promoted path with a named session", async () => {
     const record = makeRun({ id: "r1", standalone: true, sessionFilePath: sessionFile });
     const storage = makeStorage([record]);
@@ -549,13 +564,35 @@ describe("handleEnter session promotion", () => {
       expect.objectContaining({ withSession: expect.any(Function) })
     );
 
-    // withSession names the replacement session.
+    // withSession names the replacement session. The fixture must only offer what a real
+    // ReplacedSessionContext offers — an invented method here is how the original bug
+    // (sctx.setSessionName never existed) passed its own test for two months.
     const opts = (ctx.switchSession.mock.calls[0] as unknown[])[1] as {
       withSession: (c: any) => Promise<void>;
     };
-    const sctx = { setSessionName: vi.fn() };
+    const sctx = makeReplacedSessionContext();
     await opts.withSession(sctx);
     expect(sctx.setSessionName).toHaveBeenCalledWith(expect.stringContaining("Job"));
+  });
+
+  it("does not let a failure to name the session escape withSession", async () => {
+    const record = makeRun({ id: "r1", standalone: true, sessionFilePath: sessionFile });
+    const storage = makeStorage([record]);
+    const ctx = makeCtx();
+    vi.mocked(promoteSessionToResumable).mockReturnValue("/promoted/run.jsonl");
+
+    await handleEnter("", ctx, storage, () => {});
+
+    const opts = (ctx.switchSession.mock.calls[0] as unknown[])[1] as {
+      withSession: (c: any) => Promise<void>;
+    };
+    const sctx = makeReplacedSessionContext();
+    sctx.setSessionName.mockImplementation(() => {
+      throw new TypeError("sctx.setSessionName is not a function");
+    });
+    // Must resolve: pi turns a throw out of switchSession into process.exit(1) with no
+    // visible error, which is exactly how /schedule-prompt enter used to kill pi.
+    await expect(opts.withSession(sctx)).resolves.toBeUndefined();
   });
 
   it("falls back to entering in place (and warns) when promotion fails", async () => {
