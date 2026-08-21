@@ -559,6 +559,13 @@ export class CronScheduler {
     if (this.subprocessWatchdog !== null) return;
     const t = setInterval(() => {
       this.sweepStaleSubprocesses();
+      // Also poke the subprocess queue: an entry parked because the busy gate
+      // read "sending" is otherwise only released by a subprocess completion or
+      // the next start(), so a gate that stuck (cross-context send, missed
+      // agent_end) strands it indefinitely. drainSubprocessQueue clears a stale
+      // gate itself, so this is a no-op whenever the queue is empty or the
+      // scheduler is genuinely busy.
+      if (subprocessQueue.length > 0) this.drainSubprocessQueue();
       this.recoverDeferredIfIdle();
     }, SUBPROCESS_SWEEP_MS);
     if (typeof (t as NodeJS.Timeout).unref === "function") (t as NodeJS.Timeout).unref();
@@ -674,22 +681,46 @@ export class CronScheduler {
     // user-queued retry survives the swap.
   }
 
+  /**
+   * The instance that owns the live timer set — `this` normally, the live
+   * scheduler when `this` has been retired by a session swap.
+   *
+   * The tool/command surface (`addJob`/`removeJob`/`updateJob`) is reached
+   * through the *calling session's* extension instance, and that instance's
+   * scheduler may long since have been stopped by a later session's `start()`
+   * (in RPC mode any context session can trigger one). Mutating timers on a
+   * retired instance is a silent no-op — `scheduleJob`/`unscheduleJob` are
+   * deliberately inert once `stopped` (L1) — so the change lands in storage and
+   * nowhere else: a freshly added job never fires (nothing re-syncs disk → timers
+   * on the live instance), and a removed job keeps firing off the live
+   * instance's timer.
+   *
+   * Falling back to `this` when there is no live scheduler is safe: the next
+   * `start()` re-reads storage and arms whatever it finds there.
+   */
+  private timerOwner(): CronScheduler {
+    if (!this.stopped) return this;
+    if (activeScheduler && !activeScheduler.stopped) return activeScheduler;
+    return this;
+  }
+
   addJob(job: CronJob): void {
     if (job.enabled) {
-      this.scheduleJob(job);
+      this.timerOwner().scheduleJob(job);
     }
     this.emitChange({ type: "add", job });
   }
 
   removeJob(id: string): void {
-    this.unscheduleJob(id);
+    this.timerOwner().unscheduleJob(id);
     this.emitChange({ type: "remove", jobId: id });
   }
 
   updateJob(id: string, updated: CronJob): void {
-    this.unscheduleJob(id);
+    const owner = this.timerOwner();
+    owner.unscheduleJob(id);
     if (updated.enabled) {
-      this.scheduleJob(updated);
+      owner.scheduleJob(updated);
     }
     this.emitChange({ type: "update", job: updated });
   }
@@ -1255,6 +1286,12 @@ export class CronScheduler {
       // subprocess while the active scheduler is sending/retrying a scheduled
       // prompt into the live agent. The queue is drained again when that turn
       // settles (processTurnEnd → advanceAfterTurn).
+      //
+      // Recover a stuck gate first, for the same reason executeJobIfLeader does:
+      // if the mirror reads busy but pi is authoritatively idle, that send's
+      // agent_end never arrived (typically because it landed on another
+      // session's runner) and everything queued here would wait on it forever.
+      sched.clearGateIfStale();
       if (sched.sending || sched.retrying) break;
       const next = subprocessQueue.shift();
       if (!next) break;
@@ -1414,6 +1451,19 @@ export class CronScheduler {
     // gone, but a tick can also arrive from a cron callback that fired just
     // before stop().
     if (this.stopped) return;
+    // Authoritative recovery: if the mirror says "busy" but pi reports idle past
+    // the grace window, the agent_start/end events were missed — clear the stale
+    // flags so this fire proceeds on time instead of deferring forever.
+    //
+    // Runs BEFORE the subprocess short-circuits below, not just on the main-send
+    // path: `enqueueOrRunSubprocess` gates on the very same `sending`/`retrying`
+    // mirror, and parks the job on the module-scope `subprocessQueue` when it
+    // reads busy — without touching storage, emitting output, or logging. A gate
+    // stuck by a cross-context send (whose agent_end lands on a *different*
+    // session's extension runner, so this instance never sees it) therefore made
+    // command/dedicated jobs vanish silently and permanently, while ordinary
+    // jobs recovered here on their next tick.
+    this.clearGateIfStale();
     if (job.command) {
       // Shell command — runs in a child process, never invokes the agent.
       // Routed through the host-wide subprocess queue so it doesn't run in
@@ -1430,10 +1480,6 @@ export class CronScheduler {
       this.enqueueOrRunSubprocess("dedicated", job);
       return;
     }
-    // Authoritative recovery: if the mirror says "busy" but pi reports idle past
-    // the grace window, the agent_start/end events were missed — clear the stale
-    // flags so this fire proceeds on time instead of deferring forever.
-    this.clearGateIfStale();
     // Defer if our event-mirrored flags say busy, OR if pi authoritatively reports
     // it is streaming. The mirror flags (agentRunning/sending/retrying) can diverge
     // from pi's real isStreaming — agent_end is suppressed on overflow recovery,

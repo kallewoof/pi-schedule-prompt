@@ -3512,6 +3512,8 @@ describe("notify emits unconditionally (silent-park regression)", () => {
 // and let the fire proceed.
 
 const GRACE_MS = 60 * 1000;
+/** Mirrors SUBPROCESS_SWEEP_MS in scheduler.ts. */
+const SUBPROCESS_SWEEP_INTERVAL_MS = 60 * 1000;
 
 describe("authoritative idle-gate recovery", () => {
   it("fires a deferred-eligible job when pi reports idle but the mirror is stuck busy", async () => {
@@ -3530,6 +3532,65 @@ describe("authoritative idle-gate recovery", () => {
     expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
     expect(storage.removeJob).toHaveBeenCalledWith(job.id);
     expect((scheduler as any).deferredActions).toHaveLength(0);
+  });
+
+  it("dispatches a command job when pi reports idle but the mirror is stuck busy", async () => {
+    // Regression: executeJobIfLeader short-circuited command/dedicated jobs to
+    // enqueueOrRunSubprocess *before* clearGateIfStale(). That gate reads the same
+    // stuck `sending` mirror, so the job was parked on the module-scope queue with
+    // no storage write, no output and no log — invisibly, and forever.
+    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", command: true, prompt: "echo hi" });
+    const storage = makeMockStorage([job]);
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => true) };
+    const scheduler = makeScheduler(storage, pi as any);
+
+    // Stuck mirror: a cross-context send's agent_end landed on another session's
+    // extension runner, so this instance never cleared `sending`.
+    (scheduler as any).sending = true;
+
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    expect(getQueuedSubprocessJobIds()).not.toContain("cmd");
+    expect(pi.exec).toHaveBeenCalledWith("bash", ["-c", "echo hi"], expect.anything());
+    expect(storage.updateJob).toHaveBeenCalledWith("cmd", expect.objectContaining({ lastStatus: "running" }));
+  });
+
+  it("still queues a command job while pi reports genuinely busy", async () => {
+    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", command: true, prompt: "echo hi" });
+    const storage = makeMockStorage([job]);
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => false) };
+    const scheduler = makeScheduler(storage, pi as any);
+
+    (scheduler as any).sending = true; // mirror busy AND pi genuinely busy
+
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    expect(getQueuedSubprocessJobIds()).toContain("cmd");
+    expect(pi.exec).not.toHaveBeenCalled();
+  });
+
+  it("the subprocess watchdog releases a job parked behind a gate that later goes stale", async () => {
+    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", command: true, prompt: "echo hi" });
+    const storage = makeMockStorage([job]);
+    let idle = false;
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => idle) };
+    const scheduler = makeScheduler(storage, pi as any);
+    scheduler.start(); // arms the sweep interval
+
+    (scheduler as any).sending = true;
+    await executeJob(scheduler, job);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(getQueuedSubprocessJobIds()).toContain("cmd");
+
+    // The turn settles but its agent_end never reaches us; only pi knows.
+    idle = true;
+    await vi.advanceTimersByTimeAsync(SUBPROCESS_SWEEP_INTERVAL_MS);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+
+    expect(getQueuedSubprocessJobIds()).not.toContain("cmd");
+    expect(pi.exec).toHaveBeenCalledWith("bash", ["-c", "echo hi"], expect.anything());
   });
 
   it("does NOT recover within the post-send grace window (avoids double-fire)", async () => {
@@ -4046,6 +4107,77 @@ describe("scheduled main-session sends and subprocess jobs are mutually exclusiv
     await (scheduler as any).executeJobIfLeader(dedicated);
     for (let i = 0; i < 10; i++) await Promise.resolve();
     expect(pi.exec).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ---- Timer mutations from a retired instance ----
+//
+// The tool surface (add/remove/update) is reached through the *calling session's*
+// extension instance. In RPC mode that instance's scheduler may already have been
+// retired by a later context session's start(), and scheduleJob/unscheduleJob are
+// deliberately inert once stopped — so the mutation used to land in storage and
+// nowhere else.
+
+describe("timer mutations routed from a retired scheduler instance", () => {
+  function makeRetiredAndLive() {
+    const storage = makeMockStorage([]);
+    const retired = makeScheduler(storage, makeMockPi());
+    retired.start();
+    const live = makeScheduler(storage, makeMockPi());
+    live.start(); // retires `retired` and claims activeScheduler
+    return { storage, retired, live };
+  }
+
+  it("addJob arms the timer on the live scheduler, not nowhere", () => {
+    const { storage, retired, live } = makeRetiredAndLive();
+    expect((retired as any).stopped).toBe(true);
+
+    const job = makeJob({ id: "weekly", type: "cron", schedule: "0 0 10 * * 5" });
+    storage.addJob(job);
+    retired.addJob(job);
+
+    expect((live as any).jobs.has("weekly")).toBe(true);
+    expect((retired as any).jobs.has("weekly")).toBe(false);
+  });
+
+  it("removeJob disarms the live scheduler's timer, so a deleted job stops firing", () => {
+    const { storage, retired, live } = makeRetiredAndLive();
+
+    const job = makeJob({ id: "weekly", type: "cron", schedule: "0 0 10 * * 5" });
+    storage.addJob(job);
+    live.addJob(job);
+    expect((live as any).jobs.has("weekly")).toBe(true);
+
+    storage.removeJob("weekly");
+    retired.removeJob("weekly");
+
+    expect((live as any).jobs.has("weekly")).toBe(false);
+  });
+
+  it("updateJob re-arms on the live scheduler", () => {
+    const { storage, retired, live } = makeRetiredAndLive();
+
+    const job = makeJob({ id: "weekly", type: "cron", schedule: "0 0 10 * * 5" });
+    storage.addJob(job);
+    live.addJob(job);
+
+    const updated = { ...job, schedule: "0 30 9 * * 1" };
+    retired.updateJob("weekly", updated);
+
+    expect((live as any).jobs.has("weekly")).toBe(true);
+    expect((retired as any).jobs.has("weekly")).toBe(false);
+  });
+
+  it("falls back to itself when no live scheduler remains (start() re-reads storage anyway)", () => {
+    const storage = makeMockStorage([]);
+    const only = makeScheduler(storage, makeMockPi());
+    only.start();
+    only.stop({ reason: "quit" }); // clears activeScheduler
+
+    const job = makeJob({ id: "weekly", type: "cron", schedule: "0 0 10 * * 5" });
+    storage.addJob(job);
+    expect(() => only.addJob(job)).not.toThrow();
+    expect((only as any).jobs.has("weekly")).toBe(false);
   });
 });
 
