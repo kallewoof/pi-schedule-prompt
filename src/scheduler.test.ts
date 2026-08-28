@@ -2563,9 +2563,9 @@ describe("formatDedicatedRunOutput dedups streaming message_update events (Bug 4
   });
 
   it("caps total output size to prevent storage bloat", () => {
-    // Synthesize a single message with 500 KB of thinking content. Even after
+    // Synthesize a single message with 2 MB of thinking content. Even after
     // dedup, this is too big to store; the cap must kick in.
-    const huge = "x".repeat(500_000);
+    const huge = "x".repeat(2_000_000);
     const stdout = JSON.stringify({
       type: "agent_end",
       messages: [
@@ -2577,9 +2577,42 @@ describe("formatDedicatedRunOutput dedups streaming message_update events (Bug 4
       ],
     });
     const { output } = formatDedicatedRunOutput(stdout, "", 0, false, 5);
-    // 64 KB cap + truncation suffix.
-    expect(output.length).toBeLessThan(70_000);
+    // 256 KB cap + truncation marker.
+    expect(output.length).toBeLessThan(256 * 1024 + 500);
     expect(output).toContain("[output truncated;");
+  });
+
+  it("keeps the end of an over-long run, not just the beginning", () => {
+    // The conclusion is what a standalone report exists to deliver, so an
+    // overflowing run must not lose its tail.
+    const filler = "middle padding. ".repeat(40_000); // ~640 KB, well over the cap
+    const stdout = JSON.stringify({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "text", text: "OPENING-MARKER" },
+            { type: "thinking", thinking: filler },
+            { type: "text", text: "FINAL-RESULT-MARKER" },
+          ],
+          stopReason: "stop",
+        },
+      ],
+    });
+    const { output, blocks } = formatDedicatedRunOutput(stdout, "", 0, false, 5);
+
+    // Flat string: diagnostic header, opening, and conclusion all survive.
+    expect(output).toContain("[exit=0");
+    expect(output).toContain("OPENING-MARKER");
+    expect(output).toContain("FINAL-RESULT-MARKER");
+    expect(output).toContain("bytes omitted from the middle");
+
+    // Structured blocks: the final assistant block survives intact.
+    const last = blocks[blocks.length - 1];
+    expect(last.kind).toBe("assistant");
+    expect((last as { text: string }).text).toBe("FINAL-RESULT-MARKER");
+    expect(blocks.some((b) => b.kind === "assistant" && b.text === "OPENING-MARKER")).toBe(true);
   });
 
   it("preserves separate logical messages across multiple message_start events", () => {
@@ -2776,17 +2809,46 @@ describe("messagesToBlocks / renderBlocksToText", () => {
     expect(renderBlocksToText(messagesToBlocks(messages))).toBe(renderMessages(messages));
   });
 
-  it("capBlocks bounds serialized size and appends a truncation marker", () => {
+  it("capBlocks keeps head and tail and elides the middle", () => {
     const big = [
       { kind: "assistant" as const, text: "a".repeat(100) },
       { kind: "assistant" as const, text: "b".repeat(100) },
       { kind: "assistant" as const, text: "c".repeat(100) },
+      { kind: "assistant" as const, text: "d".repeat(100) },
     ];
+    // Total 400 > budget 300. Tail budget = 180 → only d fits; the remaining
+    // 200 goes to the head → a and b. c is the elided middle.
+    const capped = capBlocks(big, 300);
+    expect(capped).toHaveLength(4);
+    expect((capped[0] as { text: string }).text).toBe("a".repeat(100));
+    expect((capped[1] as { text: string }).text).toBe("b".repeat(100));
+    expect((capped[2] as { text: string }).text).toBe("[output truncated: 1 block omitted from the middle]");
+    expect((capped[3] as { text: string }).text).toBe("d".repeat(100));
+  });
+
+  it("capBlocks preserves the tail of a final block larger than the whole budget", () => {
+    const big = [
+      { kind: "assistant" as const, text: "a".repeat(100) },
+      { kind: "assistant" as const, text: "b".repeat(100) },
+      { kind: "assistant" as const, text: `${"c".repeat(100)}THE-END` },
+    ];
+    // No whole block fits the 60%-of-150 = 90 byte tail budget, so the last
+    // block is clamped to its own tail rather than dropped.
     const capped = capBlocks(big, 150);
-    // First block fits (100 <= 150); second would overflow (100+100 > 150) → marker.
-    expect(capped).toHaveLength(2);
-    expect(capped[0].kind).toBe("assistant");
-    expect((capped[1] as { text: string }).text).toBe("[output truncated]");
+    const last = capped[capped.length - 1] as { text: string };
+    expect(last.text.startsWith("…")).toBe(true);
+    expect(last.text.endsWith("THE-END")).toBe(true);
+    expect(last.text.length).toBeLessThanOrEqual(91);
+  });
+
+  it("capBlocks does not split a surrogate pair when clamping a block tail", () => {
+    const emoji = "🎉";
+    const big = [{ kind: "assistant" as const, text: emoji.repeat(200) }];
+    // Odd budget forces a cut that could land inside a surrogate pair.
+    const capped = capBlocks(big, 101);
+    const text = (capped[capped.length - 1] as { text: string }).text;
+    expect(text).not.toContain("\uFFFD");
+    expect(text.slice(1)).toBe(emoji.repeat(text.slice(1).length / 2));
   });
 
   it("capBlocks keeps everything when under budget", () => {

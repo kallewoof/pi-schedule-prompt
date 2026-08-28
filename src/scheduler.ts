@@ -26,6 +26,32 @@ const TAIL_MAX_LINES = 3;
 const TAIL_MAX_BYTES = 500;
 
 /**
+ * Ceiling on a stored run's rendered output (flat string and structured blocks
+ * alike). Keeps `.pi/schedule-prompts.json` bounded: a runaway agent can emit
+ * multi-MB thinking traces per run, and run history retains several records.
+ *
+ * Worst-case storage is `RUN_OUTPUT_MAX_BYTES × MAX_RUN_HISTORY (10) × 2`
+ * (`output` and `blocks` hold the same transcript in two shapes) ≈ 5 MB, which
+ * the atomic whole-file rewrite handles fine. The previous 64 KB was tight
+ * enough that an ordinary hour-long standalone run — thinking blocks and tool
+ * results included — overflowed it, so a report that read as "not that long"
+ * still came back elided.
+ */
+export const RUN_OUTPUT_MAX_BYTES = 256 * 1024;
+
+/**
+ * When a run exceeds `RUN_OUTPUT_MAX_BYTES`, what fraction of the budget is
+ * reserved for the *end* of the transcript.
+ *
+ * A head-only cap is actively wrong for the standalone/report case: a job that
+ * runs long enough to overflow is precisely the one whose conclusion — the final
+ * assistant summary, the results the report exists to deliver — sits at the very
+ * end. Dropping the tail throws away the payload and keeps the setup. So we keep
+ * both ends and elide the middle, weighted toward the tail.
+ */
+const OUTPUT_TAIL_BUDGET_FRACTION = 0.6;
+
+/**
  * How long a job may legitimately sit at `lastStatus === "running"` before a
  * startup recovery pass treats it as a crashed run. Sized just past the longest
  * a real run can live: a dedicated/command subprocess is killed at
@@ -2421,8 +2447,8 @@ export class CronScheduler {
       jobType: job.type,
       startTime: startTime ?? endTime,
       endTime,
-      output: renderBlocksToText(blocks),
-      blocks: capBlocks(blocks, 64 * 1024),
+      output: capOutputText(renderBlocksToText(blocks), RUN_OUTPUT_MAX_BYTES),
+      blocks: capBlocks(blocks, RUN_OUTPUT_MAX_BYTES),
       status,
     };
     this.storage.addRunRecord(record);
@@ -2725,15 +2751,14 @@ export function formatDedicatedRunOutput(
   // Extracted before the head-preserving cap below, which discards the tail —
   // exactly the part needed to see what a killed/looping run was doing last.
   const tailSnippet = extractOutputTail(output);
-  // Cap at 64 KB to keep storage bounded. Without this, a runaway agent that
-  // emits multi-MB thinking blocks per run plus retained records can balloon
-  // the storage file to hundreds of MB.
-  const MAX_OUTPUT_BYTES = 64 * 1024;
-  if (output.length > MAX_OUTPUT_BYTES) {
-    const head = output.slice(0, MAX_OUTPUT_BYTES);
-    output = `${head}\n\n[output truncated; full size = ${output.length} bytes]`;
-  }
-  return { output, blocks: capBlocks(blocks, MAX_OUTPUT_BYTES), hasAgentEnd, sessionId, tailSnippet };
+  output = capOutputText(output, RUN_OUTPUT_MAX_BYTES);
+  return {
+    output,
+    blocks: capBlocks(blocks, RUN_OUTPUT_MAX_BYTES),
+    hasAgentEnd,
+    sessionId,
+    tailSnippet,
+  };
 }
 
 /**
@@ -2919,24 +2944,117 @@ export function renderBlocksToText(blocks: ReadonlyArray<RunOutputBlock>): strin
 }
 
 /**
- * Bound the serialized size of a block array, mirroring the 64 KB cap applied to
- * the flat `output` string. Keeps the head (earliest blocks) and appends a
- * marker block when the tail is dropped, so persisted storage stays bounded even
- * for runaway agents that emit multi-MB thinking traces.
+ * Serialized size of a single block, used by both caps below.
+ */
+function blockSize(b: RunOutputBlock): number {
+  return b.kind === "toolCall" ? b.name.length + b.args.length : b.text.length;
+}
+
+/**
+ * Take the last `maxChars` code units of a string without splitting a surrogate
+ * pair (which would leave a lone half and render as U+FFFD).
+ */
+function sliceTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let start = text.length - maxChars;
+  const code = text.charCodeAt(start);
+  if (code >= 0xdc00 && code <= 0xdfff) start++; // don't start on a low surrogate
+  return text.slice(start);
+}
+
+/** Mirror of `sliceTail` for the head: never end on a lone high surrogate. */
+function sliceHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end--; // don't end on a high surrogate
+  return text.slice(0, end);
+}
+
+/**
+ * Bound the flat `output` string, keeping both ends and eliding the middle.
+ *
+ * The head matters (it carries the `[exit=… killed=… duration=…s]` diagnostic
+ * header that `summarizeIncompleteRun`/`detectFailureHint` parse, plus the
+ * opening of the transcript); the tail matters more (the run's conclusion). A
+ * head-only cap silently discarded the latter.
+ */
+export function capOutputText(output: string, maxBytes: number): string {
+  if (output.length <= maxBytes) return output;
+  const tailBudget = Math.floor(maxBytes * OUTPUT_TAIL_BUDGET_FRACTION);
+  const headBudget = maxBytes - tailBudget;
+  const head = sliceHead(output, headBudget);
+  const tail = sliceTail(output, tailBudget);
+  const omitted = output.length - head.length - tail.length;
+  return (
+    `${head}\n\n[output truncated; full size = ${output.length} bytes, ` +
+    `${omitted} bytes omitted from the middle — the end of the run is preserved below]\n\n${tail}`
+  );
+}
+
+/**
+ * Bound the serialized size of a block array, mirroring `capOutputText`'s cap on
+ * the flat `output` string, so persisted storage stays bounded even for runaway
+ * agents that emit multi-MB thinking traces.
+ *
+ * Keeps the *head* and the *tail* of the transcript and elides the middle,
+ * weighted toward the tail (see `OUTPUT_TAIL_BUDGET_FRACTION`): for a long
+ * standalone run the concluding blocks are the report's actual payload, and the
+ * previous head-only cap dropped exactly those.
  */
 export function capBlocks(blocks: ReadonlyArray<RunOutputBlock>, maxBytes: number): RunOutputBlock[] {
-  const kept: RunOutputBlock[] = [];
-  let used = 0;
-  for (const b of blocks) {
-    const size = b.kind === "toolCall" ? b.name.length + b.args.length : b.text.length;
-    if (used + size > maxBytes) {
-      kept.push({ kind: "assistant", text: "[output truncated]" });
-      break;
-    }
-    used += size;
-    kept.push(b);
+  let total = 0;
+  for (const b of blocks) total += blockSize(b);
+  if (total <= maxBytes) return [...blocks];
+
+  const tailBudget = Math.floor(maxBytes * OUTPUT_TAIL_BUDGET_FRACTION);
+
+  // Walk backwards, taking whole blocks while they fit the tail budget.
+  let tailStart = blocks.length;
+  let tailUsed = 0;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const size = blockSize(blocks[i]);
+    if (tailUsed + size > tailBudget) break;
+    tailUsed += size;
+    tailStart = i;
   }
-  return kept;
+
+  // A single final block larger than the whole tail budget (e.g. one enormous
+  // summary message) would otherwise leave the tail empty and lose the ending
+  // entirely — keep that block's own tail instead.
+  let clampedLast: RunOutputBlock | null = null;
+  if (tailStart === blocks.length) {
+    const last = blocks[blocks.length - 1];
+    tailStart = blocks.length - 1;
+    if (last.kind === "toolCall") {
+      clampedLast = { ...last, args: `…${sliceTail(last.args, Math.max(0, tailBudget - last.name.length))}` };
+    } else {
+      clampedLast = { ...last, text: `…${sliceTail(last.text, tailBudget)}` };
+    }
+    tailUsed = tailBudget;
+  }
+
+  // Fill the remaining budget from the head, forwards.
+  const headBudget = maxBytes - tailUsed;
+  const head: RunOutputBlock[] = [];
+  let headUsed = 0;
+  for (let i = 0; i < tailStart; i++) {
+    const size = blockSize(blocks[i]);
+    if (headUsed + size > headBudget) break;
+    headUsed += size;
+    head.push(blocks[i]);
+  }
+
+  const omitted = tailStart - head.length;
+  const tail = clampedLast ? [clampedLast] : blocks.slice(tailStart);
+  if (omitted <= 0) return [...head, ...tail];
+  const plural = omitted === 1 ? "" : "s";
+  const where = head.length > 0 ? "from the middle" : "from the start";
+  return [
+    ...head,
+    { kind: "assistant", text: `[output truncated: ${omitted} block${plural} omitted ${where}]` },
+    ...tail,
+  ];
 }
 
 /**
