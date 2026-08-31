@@ -1047,6 +1047,9 @@ export default async function (pi: ExtensionAPI) {
             lines.push(`${status} ${job.name} (${job.id})`);
             lines.push(`  Schedule: ${formatSchedule(job.type, job.schedule)} | Type: ${job.type} | Recurring: ${job.type !== "once" ? "yes" : "no"} | Guaranteed: ${job.guaranteed ? "yes" : "no"} | Dedicated: ${job.dedicatedContext ? "yes" : "no"}`);
             lines.push(`  ${job.command ? "Command ($): " : "Prompt: "}${job.prompt}`);
+            if (job.prefill) {
+              lines.push(`  Reasoning prefill: ${job.prefill}`);
+            }
             if (nextRun) {
               const hint = formatRelativeHint(nextRun);
               lines.push(`  Next run: ${formatLocalDateTime(nextRun)}${hint ? ` (${hint})` : ""}`);

@@ -18,7 +18,7 @@ export function createCronTool(
     name: "schedule_prompt",
     label: "Schedule Prompt",
     description:
-      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools.",
+      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools. For an agent job whose approach matters, set prefill to the opening of the reasoning the model should continue from when it fires.",
     parameters: CronToolParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -61,6 +61,13 @@ export function createCronTool(
             if (params.command && (params.dedicatedContext || params.standalone)) {
               throw new Error(
                 "command=true is mutually exclusive with dedicatedContext / standalone — use one or the other."
+              );
+            }
+
+            const prefill = params.prefill?.trim() || undefined;
+            if (prefill && params.command) {
+              throw new Error(
+                "prefill primes the model's reasoning, so it is meaningless with command=true (the prompt runs as a shell command, no model involved). Drop one of the two."
               );
             }
 
@@ -140,6 +147,7 @@ export function createCronTool(
               dedicatedContext: params.dedicatedContext ?? false,
               standalone: params.standalone ?? false,
               command: params.command ?? false,
+              prefill,
               targetContext: (ctx as any)?.context as string | undefined,
             };
 
@@ -153,7 +161,7 @@ export function createCronTool(
               content: [
                 {
                   type: "text",
-                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}`,
+                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}${job.prefill ? `\nReasoning prefill: ${job.prefill}` : ""}`,
                 },
               ],
               details,
@@ -274,6 +282,8 @@ export function createCronTool(
             if (params.dedicatedContext !== undefined) updates.dedicatedContext = params.dedicatedContext;
             if (params.standalone !== undefined) updates.standalone = params.standalone;
             if (params.command !== undefined) updates.command = params.command;
+            // An empty string clears the prefill; that is the only way back to "unprimed".
+            if (params.prefill !== undefined) updates.prefill = params.prefill.trim() || undefined;
             if (params.jobType) updates.type = params.jobType as CronJobType;
 
             const effectiveCommand = updates.command ?? job.command ?? false;
@@ -282,6 +292,13 @@ export function createCronTool(
             if (effectiveCommand && (effectiveDedicated || effectiveStandalone)) {
               throw new Error(
                 "command=true is mutually exclusive with dedicatedContext / standalone — use one or the other."
+              );
+            }
+
+            const effectivePrefill = "prefill" in updates ? updates.prefill : job.prefill;
+            if (effectivePrefill && effectiveCommand) {
+              throw new Error(
+                "prefill primes the model's reasoning, so it is meaningless with command=true (the prompt runs as a shell command, no model involved). Clear one of the two (pass prefill=\"\" to drop the prefill)."
               );
             }
 
@@ -365,6 +382,9 @@ export function createCronTool(
               lines.push(`${status} ${job.name} (${job.id})`);
               lines.push(`  Type: ${job.type} | Recurring: ${job.type !== "once" ? "yes" : "no"} | Schedule: ${formatSchedule(job.type, job.schedule)} | Guaranteed: ${job.guaranteed ? "yes" : "no"} | Dedicated: ${job.dedicatedContext ? "yes" : "no"} | Standalone: ${job.standalone ? "yes" : "no"}`);
               lines.push(`  ${job.command ? "Command ($): " : "Prompt: "}${job.prompt}`);
+              if (job.prefill) {
+                lines.push(`  Reasoning prefill: ${job.prefill}`);
+              }
               lines.push(`  ${lastStr} ${nextStr ? `| ${nextStr}` : ""}`);
               lines.push(`  Runs: ${job.runCount} | Status: ${job.lastStatus || "pending"}`);
               if (job.description) {
@@ -462,6 +482,9 @@ export function createCronTool(
             ? theme.fg("accent", "Command ($):")
             : theme.fg("dim", "Prompt:");
           lines.push(`  ${promptLabel} ${job.prompt}`);
+          if (job.prefill) {
+            lines.push(`  ${theme.fg("dim", "Reasoning prefill:")} ${job.prefill}`);
+          }
           if (job.lastRun) {
             lines.push(`  ${theme.fg("dim", "Last run:")} ${formatISOLocal(job.lastRun)}`);
           }

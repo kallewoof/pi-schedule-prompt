@@ -7,6 +7,36 @@ import type { CronJob, CronChangeEvent, RunOutputBlock, RunRecord, SessionShutdo
 import type { CronStorage } from "./storage.js";
 import { execSubprocess, resolvePiInvocation, type ExecFn } from "./exec.js";
 
+/**
+ * Options accepted by `pi.sendUserMessage`. Named so the call sites can annotate
+ * the object they build: a conditional spread (`...(cond ? { prefill } : {})`)
+ * silently skips excess-property checking, so without the annotation a misspelled
+ * or removed option would type-check and then be ignored at runtime.
+ */
+type SendUserMessageOptions = Parameters<ExtensionAPI["sendUserMessage"]>[1];
+
+/**
+ * Delivery options for a scheduled send.
+ *
+ * `deliverAs: "followUp"` is the race safety net described at the send site. A job
+ * that carries a reasoning prefill additionally primes the turn: pi appends the
+ * text as the opening of the model's chain of thought, which the model continues
+ * instead of reasoning from scratch. Only endpoints that accept replayable
+ * reasoning carry it — pi drops it elsewhere rather than sending something the
+ * API would reject — and a message that ends up *queued* (the followUp path) is
+ * not primed either. Both are silent no-ops, so the job still runs: priming is an
+ * optimization, never a precondition.
+ *
+ * Written as two whole literals rather than a conditional spread on purpose:
+ * spread properties skip excess-property checking, so `...(x ? { prefil: y } : {})`
+ * would type-check and then be silently ignored at runtime.
+ */
+function sendOptionsFor(job: CronJob): SendUserMessageOptions {
+  return job.prefill
+    ? { deliverAs: "followUp", prefill: { thinking: job.prefill } }
+    : { deliverAs: "followUp" };
+}
+
 const GUARANTEED_RETRY_DELAY_MS = 10 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MIN = DEDICATED_JOB_TIMEOUT_MS / 60_000;
@@ -1612,12 +1642,14 @@ export class CronScheduler {
       // it once the current turn winds down — instead of throwing the fire-and-forget
       // "Agent is already processing" error and silently dropping the message. When
       // pi is idle (the normal case) deliverAs is ignored and this starts a fresh turn.
+      const sendOptions = sendOptionsFor(job);
+
       if (useContext) {
         piAny.sendMessageToContext(job.targetContext, displayMessage);
-        piAny.sendUserMessageToContext(job.targetContext, wrappedPrompt, { deliverAs: "followUp" });
+        piAny.sendUserMessageToContext(job.targetContext, wrappedPrompt, sendOptions);
       } else {
         this.pi.sendMessage(displayMessage);
-        this.pi.sendUserMessage(wrappedPrompt, { deliverAs: "followUp" });
+        this.pi.sendUserMessage(wrappedPrompt, sendOptions);
       }
       // Both send calls succeeded — an agent turn is now in flight (or queued as a
       // follow-up). sending will be cleared by notifyAgentSettled/notifyAgentEnd.
@@ -1843,7 +1875,11 @@ export class CronScheduler {
         });
         this.pi.sendUserMessage(
           `This is an automated scheduled prompt. Interpret and execute the following directly — phrases like "remind me" mean perform the action now, not schedule another reminder:\n\n${current.prompt}`,
-          { deliverAs: "followUp" }
+          // Same options as the original send, prefill included: a retried run
+          // deserves the approach the job was configured with. The retryLastTurn
+          // branch above cannot be primed — it replays the existing turn rather
+          // than starting a new one — which is fine, priming being an optimization.
+          sendOptionsFor(current)
         );
         this.contextTailJobId = jobId;
       } catch (error) {
@@ -2081,6 +2117,10 @@ export class CronScheduler {
         "--mode", "json",
         "-p",
         "--session-dir", DEDICATED_SESSION_DIR,
+        // Primes the child's first (and, for -p, only) turn: the model continues
+        // this sentence as the opening of its reasoning. Endpoints that cannot
+        // carry replayable reasoning drop it, so the run is unaffected there.
+        ...(job.prefill ? ["--prefill-thinking", job.prefill] : []),
         wrappedPrompt,
       ]);
       const result = await this.exec(invocation.command, invocation.args, {

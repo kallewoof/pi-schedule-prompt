@@ -55,6 +55,7 @@ Get prompted to do something once at a specific time:
 - ✓ **User commands**: `/schedule-prompt` interactive menu with widget visibility toggle
 - ✓ **Safety features**: duplicate name prevention, infinite loop detection, past timestamp handling
 - ✓ **Context-aware routing**: in multi-context RPC mode, jobs fire back into the conversation that created them (e.g. the Signal thread or group)
+- ✓ **Reasoning prefill**: prime a job's run with the opening of the model's chain of thought, so a complex job starts from the right approach
 
 ### Command mode (skip the agent)
 
@@ -80,6 +81,25 @@ A large fraction of scheduled prompts don't need the agent at all — plain remi
 - The recursive-scheduling block still applies on the caller side, but command jobs cannot themselves call any tools, so they cannot re-schedule.
 
 Prefer command mode whenever the task can be expressed as a one-liner; reserve the default (agent mode) for prompts that actually need the agent to reason, plan, or call tools.
+
+### Reasoning prefill (priming a job)
+
+A scheduled prompt arrives with no conversation behind it: the model sees the task and nothing about how you want it approached. The optional `prefill` parameter fixes that by supplying the *opening of the model's own reasoning* for the run, which it then continues:
+
+```
+"every morning, triage yesterday's CI failures — and start by checking whether
+ the failure is already tracked before you open anything"
+  → schedule="0 0 8 * * *",
+    prompt="Triage yesterday's CI failures.",
+    prefill="Before opening any issue I should check the tracker for an existing report of this failure."
+```
+
+- Applies to every agent-mode path: the main session, a routed RPC context, and `dedicatedContext` / `standalone` subprocess runs (passed through as `--prefill-thinking`).
+- **Rejected with `command: true`** — a shell command runs no model, so there is nothing to prime.
+- Update a job's prefill with `action="update"` and a new `prefill`; pass `prefill=""` to clear it.
+- Requires pi's response/reasoning prefill support. Only endpoints that accept replayable reasoning carry it (OpenAI-compatible completions such as llama.cpp, vLLM, DeepSeek); elsewhere pi drops it rather than sending something the API would reject. It is also dropped in the rare case where a fired prompt has to be queued behind a turn that is already running. In both cases the job runs exactly as it would have — priming is an optimization, never a precondition.
+
+Keep it short and directional ("check X first", "the answer belongs in Y"). It primes the reasoning, not the answer, so it never appears in what the model says.
 
 ### Context-aware routing (multi-context RPC mode)
 

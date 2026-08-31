@@ -56,6 +56,20 @@ export interface CronJob {
   standalone?: boolean;
   /** If true, the prompt is executed as a shell command via `bash -c` instead of being sent to the agent. Mutually exclusive with dedicatedContext and standalone. */
   command?: boolean;
+  /**
+   * Reasoning prefill: the opening of the model's chain of thought when this job
+   * fires, sent as the `thinking` channel of pi's response prefill. The model
+   * continues the sentence instead of starting to reason from scratch, which is
+   * how a scheduled prompt can carry "how to approach this" without spending the
+   * visible answer on it.
+   *
+   * Only endpoints that accept replayable reasoning carry it (OpenAI-compatible
+   * completions such as llama.cpp/vLLM/DeepSeek); elsewhere pi drops it rather
+   * than sending something the API would reject, so a job with a prefill still
+   * runs normally. Meaningless for `command` jobs (no model involved), which
+   * reject it at tool-call time.
+   */
+  prefill?: string;
 }
 
 /**
@@ -189,6 +203,12 @@ export const CronToolParams = Type.Object({
     Type.Boolean({
       description:
         "If true, the prompt is executed as a shell command via `bash -c` instead of being sent to the agent. Use for reminders (`echo \"do X\"`), external side-effects (`signal-cli send ...`), or script runs — anything that doesn't need agent reasoning. Output is shown as a notification and captured for /schedule-prompt replay. Mutually exclusive with dedicatedContext.",
+    })
+  ),
+  prefill: Type.Optional(
+    Type.String({
+      description:
+        "Optional reasoning prefill: the first sentence(s) of the model's chain of thought when the job fires, which it then continues. Use it to prime a complex job with the approach it should take (e.g. 'Before anything else I need to check how the callers use this.'). Leave unset for simple jobs; it has no effect on command=true jobs. On update, pass an empty string to clear it.",
     })
   ),
 });

@@ -440,3 +440,127 @@ describe("add action – targetContext capture", () => {
     );
   });
 });
+
+// ─── reasoning prefill ───────────────────────────────────────────────────────
+
+describe("prefill parameter", () => {
+  const PREFILL = "First check whether the migration already ran.";
+
+  it("stores a trimmed prefill on add", async () => {
+    const storage = makeStorage();
+    const scheduler = makeScheduler();
+
+    await exec(storage, scheduler, {
+      action: "add",
+      schedule: "*/5 * * * * *",
+      prompt: "check the migration",
+      prefill: `  ${PREFILL}\n`,
+    });
+
+    expect(storage.addJob).toHaveBeenCalledWith(expect.objectContaining({ prefill: PREFILL }));
+  });
+
+  it("stores undefined for an omitted or blank prefill", async () => {
+    const storage = makeStorage();
+    const scheduler = makeScheduler();
+
+    await exec(storage, scheduler, {
+      action: "add",
+      schedule: "*/5 * * * * *",
+      prompt: "check the migration",
+      prefill: "   ",
+    });
+
+    expect(storage.addJob).toHaveBeenCalledWith(expect.objectContaining({ prefill: undefined }));
+  });
+
+  it("rejects a prefill on a command job — no model runs, so nothing to prime", async () => {
+    const storage = makeStorage();
+    const scheduler = makeScheduler();
+
+    const result: any = await exec(storage, scheduler, {
+      action: "add",
+      schedule: "*/5 * * * * *",
+      prompt: "echo hi",
+      command: true,
+      prefill: PREFILL,
+    });
+
+    expect(result.details.error).toContain("prefill");
+    expect(storage.addJob).not.toHaveBeenCalled();
+  });
+
+  it("reports the prefill in the add confirmation", async () => {
+    const storage = makeStorage();
+    const scheduler = makeScheduler();
+
+    const result: any = await exec(storage, scheduler, {
+      action: "add",
+      schedule: "*/5 * * * * *",
+      prompt: "check the migration",
+      prefill: PREFILL,
+    });
+
+    expect(result.content[0].text).toContain(`Reasoning prefill: ${PREFILL}`);
+  });
+
+  it("sets a prefill on update", async () => {
+    const storage = makeStorage([makeIntervalJob()]);
+    const scheduler = makeScheduler();
+
+    await exec(storage, scheduler, { action: "update", jobId: "job-1", prefill: PREFILL });
+
+    expect(storage.updateJob).toHaveBeenCalledWith("job-1", expect.objectContaining({ prefill: PREFILL }));
+  });
+
+  it("clears a prefill on update with an empty string", async () => {
+    const storage = makeStorage([makeIntervalJob({ prefill: PREFILL })]);
+    const scheduler = makeScheduler();
+
+    await exec(storage, scheduler, { action: "update", jobId: "job-1", prefill: "" });
+
+    expect(storage.updateJob).toHaveBeenCalledWith("job-1", expect.objectContaining({ prefill: undefined }));
+  });
+
+  it("leaves an existing prefill alone when update omits the parameter", async () => {
+    const storage = makeStorage([makeIntervalJob({ prefill: PREFILL })]);
+    const scheduler = makeScheduler();
+
+    await exec(storage, scheduler, { action: "update", jobId: "job-1", name: "renamed" });
+
+    const updates = (storage.updateJob as any).mock.calls[0][1];
+    expect("prefill" in updates).toBe(false);
+  });
+
+  it("rejects switching a primed job to command mode", async () => {
+    const storage = makeStorage([makeIntervalJob({ prefill: PREFILL })]);
+    const scheduler = makeScheduler();
+
+    const result: any = await exec(storage, scheduler, {
+      action: "update",
+      jobId: "job-1",
+      command: true,
+    });
+
+    expect(result.details.error).toContain("prefill");
+    expect(storage.updateJob).not.toHaveBeenCalled();
+  });
+
+  it("allows switching to command mode when the same call clears the prefill", async () => {
+    const storage = makeStorage([makeIntervalJob({ prefill: PREFILL })]);
+    const scheduler = makeScheduler();
+
+    const result: any = await exec(storage, scheduler, {
+      action: "update",
+      jobId: "job-1",
+      command: true,
+      prefill: "",
+    });
+
+    expect(result.details.error).toBeUndefined();
+    expect(storage.updateJob).toHaveBeenCalledWith(
+      "job-1",
+      expect.objectContaining({ command: true, prefill: undefined })
+    );
+  });
+});

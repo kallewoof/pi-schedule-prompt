@@ -4579,3 +4579,106 @@ describe("session replacement: a retired scheduler never touches its stale pi", 
     (scheduler as any).stop({ reason: "quit" });
   });
 });
+
+// ─── reasoning prefill ────────────────────────────────────────────────────────
+//
+// A job's `prefill` is the opening of the model's chain of thought at fire time
+// (pi-mono's response/reasoning prefill). It has to reach every path that starts
+// a turn for the job — main session, routed RPC context, dedicated subprocess,
+// and the guaranteed retry re-send — and must be absent, not empty, when the job
+// carries none.
+
+describe("reasoning prefill", () => {
+  const PREFILL = "Before anything else, re-read yesterday's report.";
+
+  it("primes a main-session send with the job's prefill", async () => {
+    const job = makeJob({ prefill: PREFILL });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    await executeJob(scheduler, job);
+
+    expect(pi.sendUserMessage).toHaveBeenCalledWith(expect.stringContaining(job.prompt), {
+      deliverAs: "followUp",
+      prefill: { thinking: PREFILL },
+    });
+  });
+
+  it("sends no prefill key at all for a job without one", async () => {
+    const job = makeJob();
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    await executeJob(scheduler, job);
+
+    const options = pi.sendUserMessage.mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(options).toStrictEqual({ deliverAs: "followUp" });
+  });
+
+  it("primes a routed context send with the job's prefill", async () => {
+    const job = makeJob({ targetContext: "+alice", prefill: PREFILL });
+    const storage = makeMockStorage([job]);
+    const pi = {
+      ...makeMockPi(),
+      sendMessageToContext: vi.fn(),
+      sendUserMessageToContext: vi.fn(),
+    };
+    const scheduler = makeScheduler(storage, pi as any);
+
+    await executeJob(scheduler, job);
+
+    expect(pi.sendUserMessageToContext).toHaveBeenCalledWith(
+      "+alice",
+      expect.stringContaining(job.prompt),
+      { deliverAs: "followUp", prefill: { thinking: PREFILL } }
+    );
+  });
+
+  it("passes --prefill-thinking to a dedicated subprocess, ahead of the prompt", async () => {
+    const job = makeJob({ dedicatedContext: true, prefill: PREFILL });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    await (scheduler as any).executeDedicatedJob(job);
+
+    const args = (pi.exec.mock.calls[0] as unknown as [string, string[]])[1];
+    const flagIndex = args.indexOf("--prefill-thinking");
+    expect(flagIndex).toBeGreaterThanOrEqual(0);
+    expect(args[flagIndex + 1]).toBe(PREFILL);
+    // The prompt is positional and must stay last, after every flag+value pair.
+    expect(args[args.length - 1]).toContain(job.prompt);
+  });
+
+  it("omits --prefill-thinking for a dedicated job without a prefill", async () => {
+    const job = makeJob({ dedicatedContext: true });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    await (scheduler as any).executeDedicatedJob(job);
+
+    const args = (pi.exec.mock.calls[0] as unknown as [string, string[]])[1];
+    expect(args).not.toContain("--prefill-thinking");
+  });
+
+  it("re-primes a guaranteed retry that re-sends the prompt", async () => {
+    const job = makeJob({ guaranteed: true, prefill: PREFILL });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    const scheduler = makeScheduler(storage, pi);
+
+    // Context tail belongs to another job, so the retry re-sends rather than
+    // replaying the last turn.
+    (scheduler as any).contextTailJobId = "someone-else";
+    (scheduler as any).triggerRetry(job.id);
+
+    expect(pi.retryLastTurn).not.toHaveBeenCalled();
+    expect(pi.sendUserMessage).toHaveBeenCalledWith(expect.stringContaining(job.prompt), {
+      deliverAs: "followUp",
+      prefill: { thinking: PREFILL },
+    });
+  });
+});
