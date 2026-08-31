@@ -97,7 +97,7 @@ A scheduled prompt arrives with no conversation behind it: the model sees the ta
 - Applies to every agent-mode path: the main session, a routed RPC context, and `dedicatedContext` / `standalone` subprocess runs (passed through as `--prefill-thinking`).
 - **Rejected with `command: true`** — a shell command runs no model, so there is nothing to prime.
 - Update a job's prefill with `action="update"` and a new `prefill`; pass `prefill=""` to clear it.
-- Requires pi's response/reasoning prefill support. Only endpoints that accept replayable reasoning carry it (OpenAI-compatible completions such as llama.cpp, vLLM, DeepSeek); elsewhere pi drops it rather than sending something the API would reject. It is also dropped in the rare case where a fired prompt has to be queued behind a turn that is already running. In both cases the job runs exactly as it would have — priming is an optimization, never a precondition.
+- Requires pi's response/reasoning prefill support. Only endpoints that accept replayable reasoning carry it (OpenAI-compatible completions such as llama.cpp, vLLM, DeepSeek); elsewhere pi drops it rather than sending something the API would reject and the job runs exactly as it would have — priming is an optimization, never a precondition. A fired prompt that has to wait behind a turn already in progress keeps its prefill and is primed when it is delivered, so a job is never primed on one run and unprimed on the next.
 
 Keep it short and directional ("check X first", "the answer belongs in Y"). It primes the reasoning, not the answer, so it never appears in what the model says.
 

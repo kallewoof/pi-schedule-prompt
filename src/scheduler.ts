@@ -21,10 +21,10 @@ type SendUserMessageOptions = Parameters<ExtensionAPI["sendUserMessage"]>[1];
  * `deliverAs: "followUp"` is the race safety net described at the send site. A job
  * that carries a reasoning prefill additionally primes the turn: pi appends the
  * text as the opening of the model's chain of thought, which the model continues
- * instead of reasoning from scratch. Only endpoints that accept replayable
- * reasoning carry it — pi drops it elsewhere rather than sending something the
- * API would reject — and a message that ends up *queued* (the followUp path) is
- * not primed either. Both are silent no-ops, so the job still runs: priming is an
+ * instead of reasoning from scratch. The prefill travels with the message, so a
+ * send that loses the race and gets queued is primed when it is delivered — the
+ * job is handled the same way either way. Endpoints that cannot carry replayable
+ * reasoning drop it, silently and without affecting the run: priming is an
  * optimization, never a precondition.
  *
  * Written as two whole literals rather than a conditional spread on purpose:
