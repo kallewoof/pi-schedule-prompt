@@ -3081,6 +3081,131 @@ describe("stop({ reason }) preserves dedicated subprocesses across session repla
     expect(pi.appendEntry.mock.calls.length).toBe(sendCallsBeforeStop);
   });
 
+  // Regression (2026-09-07): the morning report ran to completion on an instance
+  // that a session swap had retired mid-run, wrote its run record, raised the
+  // "reports available" indicator — and posted nothing, because notifyJobStatus
+  // dropped the end notification outright. The Signal group is a separate, live
+  // RPC context; it should get the report regardless of pi session churn.
+  it("a retired instance delivers a context-targeted end notification through the LIVE scheduler", async () => {
+    const job = makeJob({ id: "ded", standalone: true, targetContext: "+alice" });
+    const storage = makeMockStorage([job]);
+    const piA = { ...makeMockPi(), sendMessageToContext: vi.fn() };
+    const piB = { ...makeMockPi(), sendMessageToContext: vi.fn() };
+    const schedulerA = makeScheduler(storage, piA as any);
+
+    const { resolveExec } = await startHangingDedicatedJob(storage, piA as any, schedulerA, job.id);
+    (schedulerA as any).stop({ reason: "new" });
+
+    const schedulerB = makeScheduler(storage, piB as any);
+    schedulerB.start();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    resolveExec({
+      stdout: JSON.stringify({
+        type: "agent_end",
+        messages: [{ role: "assistant", content: [{ type: "text", text: "Morning report" }], stopReason: "stop" }],
+      }),
+      stderr: "",
+      code: 0,
+      killed: false,
+    });
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // A sent the begin while it was still live, but nothing after being retired:
+    // the end notification must not go through its invalidated pi.
+    expect(
+      piA.sendMessageToContext.mock.calls.map(([, msg]: any[]) => msg?.customType)
+    ).toEqual(["scheduled_prompt_begin"]);
+    const endCall = piB.sendMessageToContext.mock.calls
+      .find(([, msg]: any[]) => msg?.customType === "scheduled_prompt_end");
+    expect(endCall).toBeDefined();
+    expect(endCall![0]).toBe("+alice");
+    expect(endCall![1].details.finalText).toBe("Morning report");
+
+    (schedulerB as any).stop({ reason: "quit" });
+  });
+
+  it("a retired instance still drops a bound-session notification even when a live scheduler exists", async () => {
+    // No targetContext: this is a status line about the prior session's run,
+    // which the new session has no use for. Unchanged behaviour.
+    const job = makeJob({ id: "ded", dedicatedContext: true });
+    const storage = makeMockStorage([job]);
+    const piA = makeMockPi();
+    const piB = makeMockPi();
+    const schedulerA = makeScheduler(storage, piA);
+
+    const { resolveExec } = await startHangingDedicatedJob(storage, piA, schedulerA, job.id);
+    const beforeStop = piA.appendEntry.mock.calls.length;
+    (schedulerA as any).stop({ reason: "new" });
+
+    const schedulerB = makeScheduler(storage, piB);
+    schedulerB.start();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    const bBeforeResolve = piB.appendEntry.mock.calls.length;
+
+    resolveExec({
+      stdout: JSON.stringify({
+        type: "agent_end",
+        messages: [{ role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop" }],
+      }),
+      stderr: "",
+      code: 0,
+      killed: false,
+    });
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(piA.appendEntry.mock.calls.length).toBe(beforeStop);
+    expect(piB.appendEntry.mock.calls.length).toBe(bBeforeResolve);
+
+    (schedulerB as any).stop({ reason: "quit" });
+  });
+
+  // stop() clears the timer map, so the retired instance saw no cron timer and
+  // wrote nextRun: undefined over the job's real schedule as its parting act.
+  it("a run finishing on a retired instance does not wipe the job's nextRun", async () => {
+    const job = makeJob({
+      id: "ded",
+      standalone: true,
+      targetContext: "+alice",
+      type: "cron",
+      schedule: "0 0 7 * * *",
+    });
+    const storage = makeMockStorage([job]);
+    const piA = { ...makeMockPi(), sendMessageToContext: vi.fn() };
+    const piB = { ...makeMockPi(), sendMessageToContext: vi.fn() };
+    const schedulerA = makeScheduler(storage, piA as any);
+
+    const { resolveExec } = await startHangingDedicatedJob(storage, piA as any, schedulerA, job.id);
+    (schedulerA as any).stop({ reason: "new" });
+
+    const schedulerB = makeScheduler(storage, piB as any);
+    schedulerB.start();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    resolveExec({
+      stdout: JSON.stringify({
+        type: "agent_end",
+        messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }], stopReason: "stop" }],
+      }),
+      stderr: "",
+      code: 0,
+      killed: false,
+    });
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const completion = storage.updateJob.mock.calls
+      .map(([, patch]: any[]) => patch)
+      .filter((patch: any) => patch && "lastRun" in patch)
+      .pop();
+    expect(completion).toBeDefined();
+    expect(completion.nextRun).toBeTruthy();
+
+    (schedulerB as any).stop({ reason: "quit" });
+  });
+
   it("a fresh scheduler started against the same storage does NOT double-fire a job already in-flight from the prior instance", async () => {
     // Setup a guaranteed once-job that's past-due. Scheduler A fires it; the
     // subprocess hangs; A is stopped with reason "new" (no abort). Scheduler B

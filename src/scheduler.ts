@@ -782,6 +782,14 @@ export class CronScheduler {
   }
 
   getNextRun(jobId: string): Date | null {
+    // stop() clears `this.jobs`, so a retired instance reports null for every
+    // cron job — and executeDedicatedJob writes that null straight over the
+    // job's real `nextRun`. A run that straddles a session swap (which stop()
+    // deliberately allows for dedicated subprocesses) would therefore finish by
+    // wiping its own schedule from storage. Ask whichever instance still owns
+    // the timers; when that is us, this is identical to reading `this.jobs`.
+    const owner = this.timerOwner();
+    if (owner !== this) return owner.getNextRun(jobId);
     const cron = this.jobs.get(jobId);
     if (cron) {
       const next = cron.nextRun();
@@ -1936,12 +1944,27 @@ export class CronScheduler {
     text: string,
     details: Record<string, unknown>
   ): void {
-    // If the scheduler was stopped (e.g. by session_shutdown during /new) while a
-    // subprocess was past its `await exec(...)`, the captured `pi` has been
-    // invalidated by pi-mono and the send would throw a stale-ctx error. The new
-    // session shouldn't receive notifications about the prior session's runs
-    // anyway, so drop them.
-    if (this.stopped) return;
+    // A dedicated subprocess is deliberately left running across a session swap
+    // (stop(): "aborting them defeats the entire purpose of dedicated context"),
+    // so a run routinely finishes on an instance that has since been retired.
+    // Our own `pi` is invalidated by then and would throw stale-ctx.
+    //
+    // For a bound-session notification that is the end of it: it is a status
+    // line about the prior session's run, which the new session has no use for.
+    // A context-targeted one is different — it is bound for a *separate*, still
+    // live RPC context (the Signal bridge path), and the chat should receive the
+    // report regardless of which pi session happened to be current when the
+    // subprocess exited. Dropping those is how a standalone job could run to
+    // completion, store its report, raise the "reports available" indicator, and
+    // still post nothing. Hand it to the live scheduler and its valid `pi`;
+    // that instance is not stopped, so it takes the normal path below.
+    if (this.stopped) {
+      const live = activeScheduler && !activeScheduler.stopped ? activeScheduler : null;
+      if (live && live !== this && job.targetContext) {
+        live.notifyJobStatus(job, customType, text, details);
+      }
+      return;
+    }
 
     const piAny = this.pi as any;
     const notifyToContext =
