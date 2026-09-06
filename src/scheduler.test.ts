@@ -14,6 +14,7 @@ import {
   messagesToBlocks,
   renderBlocksToText,
   capBlocks,
+  finalAssistantText,
   __resetSubprocessStateForTests,
 } from "./scheduler.js";
 import type { CronJob, RunRecord } from "./types.js";
@@ -2266,6 +2267,57 @@ describe("recurring guaranteed dedicated jobs schedule a retry on failure", () =
   });
 });
 
+describe("scheduled_prompt_end carries the run's final response", () => {
+  it("exposes the closing assistant text as finalText, past a trailing tool result", async () => {
+    const job = makeJob({
+      id: "cron-final",
+      standalone: true,
+      name: "Daily Event Check",
+      type: "cron",
+      schedule: "0 30 7 * * *",
+    });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    pi.exec.mockResolvedValueOnce({
+      stdout: JSON.stringify({
+        type: "agent_end",
+        messages: [
+          { role: "assistant", content: [{ type: "text", text: "Today's events: ..." }], stopReason: "stop" },
+          { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "exit 0" }] },
+        ],
+      }),
+      stderr: "",
+      code: 0,
+      killed: false,
+    });
+
+    const scheduler = makeScheduler(storage, pi);
+    await scheduler.runJobNow(job.id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const [, endData] = (pi.appendEntry.mock.calls as [string, any][])
+      .find(([customType]) => customType === "scheduled_prompt_end")!;
+    expect(endData.finalText).toBe("Today's events: ...");
+    expect(endData.status).toBe("success");
+  });
+
+  it("leaves finalText unset when the run produced no assistant text", async () => {
+    const job = makeJob({ id: "cron-empty", standalone: true, type: "cron", schedule: "0 30 7 * * *" });
+    const storage = makeMockStorage([job]);
+    const pi = makeMockPi();
+    pi.exec.mockResolvedValueOnce({ stdout: "", stderr: "boom", code: 1, killed: false });
+
+    const scheduler = makeScheduler(storage, pi);
+    await scheduler.runJobNow(job.id);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const [, endData] = (pi.appendEntry.mock.calls as [string, any][])
+      .find(([customType]) => customType === "scheduled_prompt_end")!;
+    expect(endData.finalText).toBeUndefined();
+    expect(endData.status).toBe("error");
+  });
+});
+
 // ---- formatDedicatedRunOutput: session id capture (standalone/enter) ----
 
 describe("formatDedicatedRunOutput: captures the session id from the header", () => {
@@ -2766,6 +2818,34 @@ describe("renderMessages includes thinking + tool calls + tool results", () => {
     ];
     const out = renderMessages(messages);
     expect(out).toContain("[result: Bash (error)]");
+  });
+});
+
+describe("finalAssistantText", () => {
+  it("returns the last assistant block, not the last block", () => {
+    expect(
+      finalAssistantText([
+        { kind: "assistant", text: "first pass" },
+        { kind: "assistant", text: "Here is your report." },
+        { kind: "toolResult", name: "bash", isError: false, text: "exit 0" },
+      ])
+    ).toBe("Here is your report.");
+  });
+
+  it("skips trailing thinking and whitespace-only assistant blocks", () => {
+    expect(
+      finalAssistantText([
+        { kind: "assistant", text: "The answer." },
+        { kind: "assistant", text: "   \n  " },
+        { kind: "thinking", text: "should I say more?" },
+      ])
+    ).toBe("The answer.");
+  });
+
+  it("returns null when the run produced no assistant text", () => {
+    expect(finalAssistantText([{ kind: "toolCall", name: "bash", args: "{}" }])).toBeNull();
+    expect(finalAssistantText([])).toBeNull();
+    expect(finalAssistantText(undefined)).toBeNull();
   });
 });
 

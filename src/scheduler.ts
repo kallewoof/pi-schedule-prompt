@@ -2233,6 +2233,13 @@ export class CronScheduler {
         jobId: job.id,
         runId: replayId,
         jobName: job.name,
+        status,
+        // The run's closing answer, carried on the notification so a host that
+        // can't reach run history — the Signal bridge, which sees only the RPC
+        // event stream — can publish the result without the transcript. Absent
+        // when the run produced no assistant text; consumers must treat that as
+        // "nothing to publish", not as an empty message.
+        finalText: finalAssistantText(blocks) ?? undefined,
         failureHint: hint ?? undefined,
         startTime,
         endTime: new Date().toISOString(),
@@ -2959,6 +2966,27 @@ export function messagesToBlocks(
  * the previous `renderMessages` output so notifications, failure-hint detection,
  * and existing tests are unaffected.
  */
+/**
+ * The assistant's closing message of a run — what a standalone job actually
+ * produced, as opposed to the transcript of how it got there.
+ *
+ * Reads the last `assistant` block rather than the last block outright: a run
+ * normally ends on a toolResult or a thinking block, and the visible answer is
+ * the assistant turn behind it. Returns null when the run produced no assistant
+ * text at all (timeout kill, immediate error), which callers treat as "nothing
+ * worth forwarding" rather than as an empty message.
+ */
+export function finalAssistantText(blocks: ReadonlyArray<RunOutputBlock> | undefined): string | null {
+  if (!blocks) return null;
+  for (let i = blocks.length - 1; i >= 0; i--) {
+    const block = blocks[i];
+    if (block.kind !== "assistant") continue;
+    const text = block.text.trim();
+    if (text) return text;
+  }
+  return null;
+}
+
 export function renderBlocksToText(blocks: ReadonlyArray<RunOutputBlock>): string {
   const parts: string[] = [];
   for (const b of blocks) {
