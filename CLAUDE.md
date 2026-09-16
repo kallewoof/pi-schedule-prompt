@@ -12,8 +12,14 @@ This is a [Pi](https://pi.dev) coding agent extension written in TypeScript. It 
 # Type check
 npx tsc --noEmit
 
+# Tests
+npm test
+
 # Run locally with Pi
 pi -e ./src/index.ts
+
+# Follow a dedicated/standalone run while it happens (see src/watch-run.ts)
+./src/watch-run.ts
 ```
 
 The package is published to npm as `pi-schedule-prompt`. There is no separate build step for local development — Pi loads TypeScript directly via `-e`.
@@ -29,6 +35,7 @@ The package is published to npm as `pi-schedule-prompt`. There is no separate bu
 - `src/scheduler.ts` — scheduling engine wrapping the `croner` library for cron jobs and native `setTimeout`/`setInterval` for one-shot and interval jobs; calls back into the Pi session to send the prompt as a user message
 - `src/tool.ts` — defines the `schedule_prompt` tool schema (TypeBox) and its `add`/`remove`/`list`/`enable`/`disable`/`update`/`cleanup` actions
 - `src/ui/cron-widget.ts` — Pi TUI widget rendered below the editor, auto-refreshes every 30 seconds, hidden when no jobs exist
+- `src/watch-run.ts` — standalone CLI (not part of the extension) that tails a dedicated/standalone subprocess's session JSONL in `~/.pi/agent/schedule-prompt-sessions/` so a long run is observable while it runs. Deliberately imports nothing from the rest of `src/` so it still works when the extension is broken; it duplicates the `DEDICATED_SESSION_DIR` path from `scheduler.ts`, which stays authoritative if the two drift.
 
 **Data flow:** `session_start` → load storage → start scheduler → on tool call: persist job → schedule it → on fire: inject user message → storage updated with last-run time.
 

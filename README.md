@@ -253,6 +253,43 @@ The tool accepts multiple time formats:
   → schedule="5m", type=interval
 ```
 
+### Watching a run in progress
+
+Dedicated and standalone jobs run in a `pi --mode json` subprocess whose output is
+only rendered once the run finishes, so a long run is opaque from inside pi —
+`/schedule-prompt ps` shows a name and an elapsed counter and nothing else.
+
+`src/watch-run.ts` tails the subprocess's own session JSONL as it is written and
+prints one row per entry, with the gap since the previous one, so it is obvious
+where the time is going:
+
+```bash
+./src/watch-run.ts             # follow the most recent run
+./src/watch-run.ts --wait      # wait for the next run to start, then follow
+./src/watch-run.ts --once      # dump what is on disk and exit
+./src/watch-run.ts --list      # list recorded runs, newest first
+```
+
+```
+15:00:01     +1s  user      Review the open TODOs and write a report.
+                  llamacpp/rotund:31b
+15:01:12  +1m12s  thinking  I should start by looking at the context directory…
+                  -> bash   cat context/TODO.md
+15:01:14     +2s  <- bash   ok, 3 lines
+15:08:41  +7m27s  -> bash   npm test
+                  ... running bash for 4m30s
+```
+
+While an entry is still in progress nothing is appended to the session file, so
+the heartbeat line reports what is outstanding and for how long. Note the session
+file is created only once the run produces its first assistant message, so a
+freshly started run shows nothing for a moment.
+
+It is a separate process on purpose: it keeps working while the pi session is
+mid-turn, it can sit in another terminal instead of taking over the editor, it
+outlives the session, and it still works when the extension itself is what you
+are debugging. Needs Node >= 23.6 (it runs the TypeScript directly, no build).
+
 ## Development
 
 **TypeScript check:**
@@ -276,6 +313,7 @@ src/
   ui/
     cron-widget.ts  # Live status widget below editor
   index.ts          # Extension entry point
+  watch-run.ts      # CLI: follow a dedicated/standalone run as it happens
 ```
 
 ## License
