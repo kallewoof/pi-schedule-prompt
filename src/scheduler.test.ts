@@ -4377,6 +4377,62 @@ describe("scheduled main-session sends and subprocess jobs are mutually exclusiv
   });
 });
 
+describe("command jobs are prioritized over other scheduled work", () => {
+  function missedInterval(overrides: Partial<CronJob>): CronJob {
+    const now = Date.now();
+    return makeJob({
+      type: "interval",
+      schedule: "30m",
+      intervalMs: 30 * 60 * 1000,
+      createdAt: new Date(now - 4 * 60 * 60 * 1000).toISOString(),
+      lastRun: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
+      lastStatus: "success",
+      ...overrides,
+    });
+  }
+
+  it("start() dispatches a missed command job before missed main-session and dedicated jobs stored ahead of it", async () => {
+    const main = missedInterval({ id: "main", prompt: "main task" });
+    const dedicated = missedInterval({ id: "ded", dedicatedContext: true, prompt: "background work" });
+    const command = missedInterval({ id: "cmd", command: true, prompt: "echo hi" });
+    const storage = makeMockStorage([main, dedicated, command]);
+    const pi = { ...makeMockPi(), isIdle: vi.fn(() => true) };
+    // Every subprocess hangs, so whichever dispatched first keeps the slot.
+    (pi.exec as any).mockImplementation(() => new Promise(() => {}));
+
+    const scheduler = makeScheduler(storage, pi as any);
+    scheduler.start();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+    expect((pi.exec.mock.calls[0] as unknown as unknown[])[1]).toEqual(["-c", "echo hi"]);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(getQueuedSubprocessJobIds()).toEqual(["ded"]);
+
+    (scheduler as any).stop({ reason: "quit" });
+  });
+
+  it("a command job queued behind a running subprocess jumps ahead of queued dedicated jobs", async () => {
+    const running = makeJob({ id: "running", dedicatedContext: true, prompt: "long run" });
+    const dedA = makeJob({ id: "dedA", dedicatedContext: true, prompt: "a" });
+    const dedB = makeJob({ id: "dedB", dedicatedContext: true, prompt: "b" });
+    const cmd1 = makeJob({ id: "cmd1", command: true, prompt: "echo 1" });
+    const cmd2 = makeJob({ id: "cmd2", command: true, prompt: "echo 2" });
+    const storage = makeMockStorage([running, dedA, dedB, cmd1, cmd2]);
+    const pi = makeMockPi();
+    (pi.exec as any).mockImplementation(() => new Promise(() => {}));
+
+    const scheduler = makeScheduler(storage, pi);
+    for (const job of [running, dedA, cmd1, dedB, cmd2]) {
+      await executeJob(scheduler, job);
+    }
+
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+    // Commands first, FIFO within each kind.
+    expect(getQueuedSubprocessJobIds()).toEqual(["cmd1", "cmd2", "dedA", "dedB"]);
+  });
+});
+
 // ---- Timer mutations from a retired instance ----
 //
 // The tool surface (add/remove/update) is reached through the *calling session's*

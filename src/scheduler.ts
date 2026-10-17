@@ -226,6 +226,24 @@ const subprocessQueue: SubprocessQueueEntry[] = [];
 let activeScheduler: CronScheduler | null = null;
 
 /**
+ * Enqueue at the back of the queue, except that a command entry goes ahead of
+ * every queued dedicated entry. A shell command usually finishes almost
+ * instantly while a dedicated run can hold the slot for many minutes, so
+ * letting the quick ones through first costs the slow ones next to nothing.
+ * Order within each kind stays FIFO.
+ */
+function pushSubprocessEntry(entry: SubprocessQueueEntry): void {
+  if (entry.kind === "command") {
+    const firstDedicated = subprocessQueue.findIndex((e) => e.kind === "dedicated");
+    if (firstDedicated !== -1) {
+      subprocessQueue.splice(firstDedicated, 0, entry);
+      return;
+    }
+  }
+  subprocessQueue.push(entry);
+}
+
+/**
  * True when `err` is pi-mono's "you kept a ctx across a session replacement"
  * guard (`ExtensionRuntime.invalidate()` → `assertActive()`, thrown from
  * `AgentSession.dispose()` onward for the disposed session's `pi`).
@@ -447,9 +465,15 @@ export class CronScheduler {
     // reflect the resets and the loop below sees the recovered "error" status.
     this.recoverStaleRunningJobs(now);
     this.purgePhantomStaleCtxRuns();
+    // Command jobs first: whichever due job dispatches first takes the single
+    // scheduled-run slot and the rest wait behind it, and a shell command
+    // usually finishes almost instantly whereas a main-session send or dedicated
+    // run can hold the slot for minutes. Matters most for the burst of missed
+    // jobs caught up below on startup.
     const allJobs = this.storage.getAllJobs();
+    const ordered = [...allJobs.filter((j) => j.command), ...allJobs.filter((j) => !j.command)];
 
-    for (const job of allJobs) {
+    for (const job of ordered) {
       if (!job.enabled) continue;
 
       // Don't double-fire a dedicated job whose subprocess survived a session
@@ -1321,7 +1345,7 @@ export class CronScheduler {
     // exclusive, so a subprocess must not launch alongside a scheduled prompt in
     // the live agent. Drained by drainSubprocessQueue once the main turn settles.
     if (isSubprocessSlotBusy() || this.sending || this.retrying) {
-      subprocessQueue.push({ kind, jobId: job.id });
+      pushSubprocessEntry({ kind, jobId: job.id });
       this.emitChange({ type: "fire", job });
       return "queued";
     }
@@ -1409,7 +1433,7 @@ export class CronScheduler {
       if (opts?.priority === "front") {
         subprocessQueue.unshift(entry);
       } else {
-        subprocessQueue.push(entry);
+        pushSubprocessEntry(entry);
       }
     }
     this.drainSubprocessQueue();
