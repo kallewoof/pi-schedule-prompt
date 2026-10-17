@@ -25,19 +25,25 @@
     "remind"
   ],
   "dependencies": {
-    "@mariozechner/pi-ai": "file:../pi-mono/packages/ai",
-    "@mariozechner/pi-coding-agent": "file:../pi-mono/packages/coding-agent",
-    "@mariozechner/pi-tui": "file:../pi-mono/packages/tui",
-    "typebox": "file:../pi-mono/node_modules/typebox",
     "croner": "^8.0.0",
     "nanoid": "^5.0.0"
+  },
+  "peerDependencies": {
+    "@mariozechner/pi-ai": "*",
+    "@mariozechner/pi-coding-agent": "*",
+    "@mariozechner/pi-tui": "*",
+    "typebox": "*"
   },
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "devDependencies": {
+    "@mariozechner/pi-ai": "file:../pi-mono/packages/ai",
+    "@mariozechner/pi-coding-agent": "file:../pi-mono/packages/coding-agent",
+    "@mariozechner/pi-tui": "file:../pi-mono/packages/tui",
     "@types/node": "^20.19.33",
+    "typebox": "file:../pi-mono/node_modules/typebox",
     "typescript": "^5.9.3",
     "vitest": "^2.0.0"
   },
