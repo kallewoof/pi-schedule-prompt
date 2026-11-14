@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createCronTool } from "./tool.js";
 import type { CronJob } from "./types.js";
 
@@ -562,5 +562,63 @@ describe("prefill parameter", () => {
       "job-1",
       expect.objectContaining({ command: true, prefill: undefined })
     );
+  });
+});
+
+describe("command jobs (system crontab)", () => {
+  afterEach(() => {
+    delete process.env.PI_SCHEDULE_NOTIFY_COMMAND;
+  });
+
+  it("rejects a schedule the system crontab can't run, before storing anything", async () => {
+    const storage = makeStorage();
+    const scheduler = makeScheduler();
+
+    for (const params of [
+      { schedule: "*/10 * * * * *" },
+      { schedule: "30s", jobType: "interval" },
+    ]) {
+      const result: any = await exec(storage, scheduler, { action: "add", prompt: "echo hi", command: true, ...params });
+      expect(result.details.error).toContain("minute resolution");
+    }
+    expect(storage.addJob).not.toHaveBeenCalled();
+  });
+
+  it("still accepts sub-minute schedules for agent jobs", async () => {
+    const storage = makeStorage();
+    const result: any = await exec(storage, makeScheduler(), { action: "add", schedule: "*/10 * * * * *", prompt: "hi" });
+    expect(result.details.error).toBeUndefined();
+  });
+
+  it("captures the notify hook and the originating chat when a command job is created", async () => {
+    process.env.PI_SCHEDULE_NOTIFY_COMMAND = "node /srv/signal/scheduled-notify.js";
+    const storage = makeStorage();
+    await execWithContext(
+      storage,
+      makeScheduler(),
+      { action: "add", schedule: "0 30 9 * * *", prompt: "echo standup", command: true },
+      "group-abc"
+    );
+    expect(storage.addJob).toHaveBeenCalledWith(
+      expect.objectContaining({
+        command: true,
+        targetContext: "group-abc",
+        notifyCommand: "node /srv/signal/scheduled-notify.js",
+      })
+    );
+  });
+
+  it("does not attach the hook to agent jobs", async () => {
+    process.env.PI_SCHEDULE_NOTIFY_COMMAND = "hook";
+    const storage = makeStorage();
+    await exec(storage, makeScheduler(), { action: "add", schedule: "0 30 9 * * *", prompt: "hi" });
+    expect(storage.addJob).toHaveBeenCalledWith(expect.objectContaining({ notifyCommand: undefined }));
+  });
+
+  it("rejects switching a job with a sub-minute schedule to command mode", async () => {
+    const storage = makeStorage([makeIntervalJob({ schedule: "30s", intervalMs: 30_000 })]);
+    const result: any = await exec(storage, makeScheduler(), { action: "update", jobId: "job-1", command: true });
+    expect(result.details.error).toContain("minute resolution");
+    expect(storage.updateJob).not.toHaveBeenCalled();
   });
 });

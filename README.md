@@ -74,11 +74,15 @@ A large fraction of scheduled prompts don't need the agent at all — plain remi
   → schedule="0 0 3 * * *", prompt='/usr/local/bin/backup.sh', command=true
 ```
 
-- **stdout/stderr** are captured and surfaced as a notification in the session (visible inline), and stored in the run history for `/schedule-prompt replay <jobId>`.
-- **Timeout:** same 20-minute limit as dedicated-context jobs.
-- **Exit code:** non-zero → job marked `error`; `guaranteed=true` schedules a 10-minute retry.
+- **Runs from the system crontab, not inside pi.** pi stores the job and keeps one managed block per workspace in your crontab in sync with it (add/update/enable/disable/remove all work as usual, and `list` still shows it). The job fires whether or not pi is running.
+- **Minute resolution:** a cron expression's seconds field must be a single value (`0 30 9 * * *`), intervals must be whole minutes, and one-time jobs are rounded up to the minute. Anything cron can't run is rejected when the job is created.
+- **Output:** if the job was created from an RPC context (e.g. a Signal chat via pi-signal-messenger), non-empty output and failures go back to that chat through the `$PI_SCHEDULE_NOTIFY_COMMAND` hook captured at creation (JSON on stdin). Every run is stored in run history for `/schedule-prompt replay <jobId>`. The runner's own log is `.pi/schedule-prompts-cron.log`.
+- **Environment:** the command runs in the workspace directory, with the PATH pi had when the entry was installed, plus `PI_SCHEDULE_JOB_ID`, `PI_SCHEDULE_JOB_NAME` and `PI_SCHEDULE_TARGET_CONTEXT`.
+- **Timeout:** 2 hours.
+- **Exit code:** non-zero → job marked `error`; `guaranteed=true` retries every 10 minutes until it succeeds.
 - **Mutually exclusive** with `dedicatedContext: true` — pick one isolation mode.
 - The recursive-scheduling block still applies on the caller side, but command jobs cannot themselves call any tools, so they cannot re-schedule.
+- **Requires** `crontab` and Node ≥ 23.6 (the runner is TypeScript executed directly).
 
 Prefer command mode whenever the task can be expressed as a one-liner; reserve the default (agent mode) for prompts that actually need the agent to reason, plan, or call tools.
 

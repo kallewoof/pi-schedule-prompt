@@ -5,6 +5,19 @@ import type { CronToolParamsType, CronToolDetails, CronJob, CronJobType } from "
 import { CronToolParams } from "./types.js";
 import type { CronStorage } from "./storage.js";
 import { CronScheduler } from "./scheduler.js";
+import { NOTIFY_COMMAND_ENV, nextCronFire, toCrontabSchedule } from "./cron.js";
+
+/**
+ * Command jobs run from the system crontab, so a schedule cron can't express
+ * (sub-minute cron seconds or intervals, croner-only syntax) must be refused
+ * now — accepted, it would be stored but never run.
+ */
+function assertCrontabCompatible(job: Pick<CronJob, "type" | "schedule" | "intervalMs" | "createdAt">): void {
+  const sched = toCrontabSchedule(job);
+  if ("error" in sched) {
+    throw new Error(`command=true: ${sched.error}`);
+  }
+}
 import { formatLocalDateTime, formatISOLocal, formatRelativeHint, formatSchedule, sortJobsByNextRun } from "./utils.js";
 
 /**
@@ -18,7 +31,7 @@ export function createCronTool(
     name: "schedule_prompt",
     label: "Schedule Prompt",
     description:
-      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools. For an agent job whose approach matters, set prefill to the opening of the reasoning the model should continue from when it fires.",
+      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. command jobs are installed in the system crontab (they run even when pi is down; minute resolution) and their non-empty output is delivered to the chat they were created from. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools. For an agent job whose approach matters, set prefill to the opening of the reasoning the model should continue from when it fires.",
     parameters: CronToolParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -132,6 +145,9 @@ export function createCronTool(
             }
 
             const now = new Date().toISOString();
+            if (params.command) {
+              assertCrontabCompatible({ type, schedule, intervalMs, createdAt: now });
+            }
             const job: CronJob = {
               id: nanoid(10),
               name: jobName,
@@ -149,6 +165,9 @@ export function createCronTool(
               command: params.command ?? false,
               prefill,
               targetContext: (ctx as any)?.context as string | undefined,
+              // The runner starts under cron with none of pi's environment, so the
+              // hook that delivers output (e.g. to Signal) is captured now.
+              notifyCommand: params.command ? process.env[NOTIFY_COMMAND_ENV] || undefined : undefined,
             };
 
             storage.addJob(job);
@@ -161,7 +180,7 @@ export function createCronTool(
               content: [
                 {
                   type: "text",
-                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}${job.prefill ? `\nReasoning prefill: ${job.prefill}` : ""}`,
+                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}${job.prefill ? `\nReasoning prefill: ${job.prefill}` : ""}${job.command ? `\nRuns from: system crontab${(() => { const n = nextCronFire(job); return n ? ` (first run ${formatLocalDateTime(n)})` : ""; })()}` : ""}`,
                 },
               ],
               details,
@@ -339,6 +358,13 @@ export function createCronTool(
               }
             }
 
+            if (effectiveCommand) {
+              assertCrontabCompatible({ ...job, ...updates });
+              if (!job.notifyCommand && process.env[NOTIFY_COMMAND_ENV]) {
+                updates.notifyCommand = process.env[NOTIFY_COMMAND_ENV];
+              }
+            }
+
             storage.updateJob(params.jobId, updates);
             const updated = { ...job, ...updates };
             scheduler.updateJob(params.jobId, updated);
@@ -381,7 +407,7 @@ export function createCronTool(
 
               lines.push(`${status} ${job.name} (${job.id})`);
               lines.push(`  Type: ${job.type} | Recurring: ${job.type !== "once" ? "yes" : "no"} | Schedule: ${formatSchedule(job.type, job.schedule)} | Guaranteed: ${job.guaranteed ? "yes" : "no"} | Dedicated: ${job.dedicatedContext ? "yes" : "no"} | Standalone: ${job.standalone ? "yes" : "no"}`);
-              lines.push(`  ${job.command ? "Command ($): " : "Prompt: "}${job.prompt}`);
+              lines.push(`  ${job.command ? "Command ($, runs from system crontab): " : "Prompt: "}${job.prompt}`);
               if (job.prefill) {
                 lines.push(`  Reasoning prefill: ${job.prefill}`);
               }

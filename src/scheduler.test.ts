@@ -18,6 +18,7 @@ import {
   __resetSubprocessStateForTests,
 } from "./scheduler.js";
 import type { CronJob, RunRecord } from "./types.js";
+import { memoryCrontab } from "./cron.js";
 
 // ---- mock factories ----
 
@@ -126,7 +127,7 @@ function makeScheduler(storage: ReturnType<typeof makeMockStorage>, pi: ReturnTy
   // Subprocess jobs no longer spawn through `pi.exec` (see src/exec.ts), but the
   // suite's ~70 existing assertions are written against the `pi.exec` spy — so
   // inject it as the scheduler's exec and they keep meaning what they meant.
-  return new CronScheduler(storage as any, pi as any, pi.exec as any);
+  return new CronScheduler(storage as any, pi as any, pi.exec as any, memoryCrontab(), vi.fn());
 }
 
 async function executeJob(scheduler: CronScheduler, job: CronJob) {
@@ -3396,18 +3397,21 @@ describe("stop({ reason }) preserves dedicated subprocesses across session repla
 });
 
 describe("subprocess slot recovery (stuck-slot regression)", () => {
-  // Regression for the production incident where command-mode scheduled prompts
-  // silently stopped firing: a leaked in-flight subprocess entry left the
-  // host-wide slot busy forever, so every later command/dedicated job queued and
-  // never dispatched (pi emitted nothing at fire time). Two guards fix it — the
+  // Regression for the production incident where subprocess-run scheduled
+  // prompts silently stopped firing: a leaked in-flight subprocess entry left the
+  // host-wide slot busy forever, so every later subprocess job queued and never
+  // dispatched (pi emitted nothing at fire time). Two guards fix it — the
   // AbortError path now drains, and a stale-slot watchdog evicts leaked entries.
-  function makeCommandJob(overrides: Partial<CronJob> = {}): CronJob {
-    return makeJob({ command: true, prompt: "echo hi", ...overrides });
+  // (Originally found with command jobs; those now run from cron, so dedicated
+  // jobs are the remaining tenants of the slot.)
+  function makeSubprocessJob(overrides: Partial<CronJob> = {}): CronJob {
+    return makeJob({ dedicatedContext: true, prompt: "do it", ...overrides });
   }
+  const promptOf = (call: unknown) => JSON.stringify(call);
 
-  it("drains the queued command job after the in-flight one is aborted (drain not skipped on AbortError)", async () => {
-    const jobA = makeCommandJob({ id: "A", prompt: "echo A" });
-    const jobB = makeCommandJob({ id: "B", prompt: "echo B" });
+  it("drains the queued subprocess job after the in-flight one is aborted (drain not skipped on AbortError)", async () => {
+    const jobA = makeSubprocessJob({ id: "A", prompt: "task A" });
+    const jobB = makeSubprocessJob({ id: "B", prompt: "task B" });
     const storage = makeMockStorage([jobA, jobB]);
     const pi = makeMockPi();
 
@@ -3436,15 +3440,15 @@ describe("subprocess slot recovery (stuck-slot regression)", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
     expect(pi.exec).toHaveBeenCalledTimes(2);
-    expect((pi.exec as any).mock.calls[1]).toEqual(["bash", ["-c", "echo B"], expect.anything()]);
+    expect(promptOf((pi.exec as any).mock.calls[1])).toContain("task B");
 
     for (let i = 0; i < 10; i++) await Promise.resolve();
     await vi.advanceTimersByTimeAsync(0);
   });
 
   it("evicts a leaked in-flight subprocess after the stale timeout and drains the queue", async () => {
-    const jobA = makeCommandJob({ id: "A", prompt: "echo A" });
-    const jobB = makeCommandJob({ id: "B", prompt: "echo B" });
+    const jobA = makeSubprocessJob({ id: "A", prompt: "task A" });
+    const jobB = makeSubprocessJob({ id: "B", prompt: "task B" });
     const storage = makeMockStorage([jobA, jobB]);
     const pi = makeMockPi();
 
@@ -3475,7 +3479,7 @@ describe("subprocess slot recovery (stuck-slot regression)", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
     expect(pi.exec).toHaveBeenCalledTimes(2);
-    expect((pi.exec as any).mock.calls[1]).toEqual(["bash", ["-c", "echo B"], expect.anything()]);
+    expect(promptOf((pi.exec as any).mock.calls[1])).toContain("task B");
 
     for (let i = 0; i < 10; i++) await Promise.resolve();
     await vi.advanceTimersByTimeAsync(0);
@@ -3544,19 +3548,28 @@ describe("notify emits unconditionally (silent-park regression)", () => {
   // the non-streaming else branch (immediate _emit) or steers during an
   // active turn — never the silent-park branch.
 
-  function makeCommandJob(overrides: Partial<CronJob> = {}): CronJob {
-    return makeJob({ command: true, prompt: "echo hi", ...overrides });
+  // These incidents were first seen with command jobs' `command_end`. Command
+  // jobs now run from cron and report through their notify hook, but dedicated
+  // jobs' `scheduled_prompt_end` goes through the very same notify path.
+  function makeSubprocessJob(overrides: Partial<CronJob> = {}): CronJob {
+    return makeJob({ dedicatedContext: true, prompt: "do it", ...overrides });
   }
+  function agentEndStdout(text: string): string {
+    return (
+      JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text }] }] }) + "\n"
+    );
+  }
+  const isEnd = (msg: any) => msg?.customType === "scheduled_prompt_end";
 
-  it("command_end emits without deliverAs even when agentRunning is true", async () => {
-    const job = makeCommandJob({ id: "cmd-A", targetContext: "+alice" });
+  it("scheduled_prompt_end emits without deliverAs even when agentRunning is true", async () => {
+    const job = makeSubprocessJob({ id: "cmd-A", targetContext: "+alice" });
     const storage = makeMockStorage([job]);
     const pi = {
       ...makeMockPi(),
       sendMessageToContext: vi.fn(),
       sendUserMessageToContext: vi.fn(),
     };
-    (pi.exec as any).mockResolvedValue({ stdout: "hello\n", stderr: "", code: 0, killed: false });
+    (pi.exec as any).mockResolvedValue({ stdout: agentEndStdout("hello"), stderr: "", code: 0, killed: false });
 
     const scheduler = makeScheduler(storage, pi as any);
     // Force the sticky-true state that triggered the prod bug.
@@ -3565,15 +3578,12 @@ describe("notify emits unconditionally (silent-park regression)", () => {
     await executeJob(scheduler, job);
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
-    // The command_end notify must reach pi-mono. Find the call carrying it.
-    const commandEndCall = pi.sendMessageToContext.mock.calls.find(
-      ([, msg]) => msg?.customType === "scheduled_prompt_command_end"
-    );
-    expect(commandEndCall).toBeDefined();
-    expect(commandEndCall![0]).toBe("+alice");
+    const endCall = pi.sendMessageToContext.mock.calls.find(([, msg]) => isEnd(msg));
+    expect(endCall).toBeDefined();
+    expect(endCall![0]).toBe("+alice");
     // If a third positional argument is passed, it must not steer pi-mono into
     // the silent-park branch.
-    const opts = commandEndCall![2];
+    const opts = endCall![2];
     expect(opts?.deliverAs).not.toBe("nextTurn");
   });
 
@@ -3584,8 +3594,8 @@ describe("notify emits unconditionally (silent-park regression)", () => {
   // when the send is a no-op, and the notification vanished with no error. When
   // the job's target is this very session there is nothing to route, so emit
   // locally — the path scheduled prompts have always fallen back to.
-  it("delivers a command_end for its own context through the session, not the routing handler", async () => {
-    const job = makeCommandJob({ id: "cmd-E", targetContext: "+alice" });
+  it("delivers an end notification for its own context through the session, not the routing handler", async () => {
+    const job = makeSubprocessJob({ id: "cmd-E", targetContext: "+alice" });
     const storage = makeMockStorage([job]);
     const pi = {
       ...makeMockPi(),
@@ -3593,32 +3603,25 @@ describe("notify emits unconditionally (silent-park regression)", () => {
       // Present but unbound underneath — exactly the production shape.
       sendMessageToContext: vi.fn(),
     };
-    (pi.exec as any).mockResolvedValue({
-      stdout: "departure\n",
-      stderr: "",
-      code: 0,
-      killed: false,
-    });
+    (pi.exec as any).mockResolvedValue({ stdout: agentEndStdout("departure"), stderr: "", code: 0, killed: false });
 
     const scheduler = makeScheduler(storage, pi as any);
     await executeJob(scheduler, job);
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
     expect(pi.sendMessageToContext).not.toHaveBeenCalled();
-    const sent = pi.sendMessage.mock.calls.find(
-      ([msg]: any[]) => msg?.customType === "scheduled_prompt_command_end"
-    );
+    const sent = pi.sendMessage.mock.calls.find(([msg]: any[]) => isEnd(msg));
     expect(sent).toBeDefined();
-    expect(JSON.stringify(sent![0].content)).toContain("departure");
+    expect(JSON.stringify(sent![0])).toContain("departure");
   });
 
   // Second production incident, same symptom, different mechanism: a
-  // context-targeted command_end fired while the target session was mid-turn.
-  // pi steers such a message into the agent instead of emitting the
+  // context-targeted end notification fired while the target session was
+  // mid-turn. pi steers such a message into the agent instead of emitting the
   // message_start/message_end pair the RPC client reads, so the Signal bridge
-  // never saw the reminder — 3 of 15 fires were lost this way.
-  it("parks a context-targeted command_end while the target session is busy, then delivers it once idle", async () => {
-    const job = makeCommandJob({ id: "cmd-D", targetContext: "+alice" });
+  // never saw it — 3 of 15 fires were lost this way.
+  it("parks a context-targeted end notification while the target session is busy, then delivers it once idle", async () => {
+    const job = makeSubprocessJob({ id: "cmd-D", targetContext: "+alice" });
     const storage = makeMockStorage([job]);
     let idle = false;
     const pi = {
@@ -3627,40 +3630,33 @@ describe("notify emits unconditionally (silent-park regression)", () => {
       sendMessageToContext: vi.fn(),
       sendUserMessageToContext: vi.fn(),
     };
-    (pi.exec as any).mockResolvedValue({
-      stdout: "don't forget\n",
-      stderr: "",
-      code: 0,
-      killed: false,
-    });
+    (pi.exec as any).mockResolvedValue({ stdout: agentEndStdout("don't forget"), stderr: "", code: 0, killed: false });
 
     const scheduler = makeScheduler(storage, pi as any);
-    await executeJob(scheduler, job);
+    // Dispatch directly: the busy mirror would otherwise park the job itself.
+    await (scheduler as any).executeDedicatedJob(job);
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
-    const findCommandEnd = () =>
-      pi.sendMessageToContext.mock.calls.find(
-        ([, msg]: any[]) => msg?.customType === "scheduled_prompt_command_end"
-      );
+    const findEnd = () => pi.sendMessageToContext.mock.calls.find(([, msg]: any[]) => isEnd(msg));
 
     // Busy: sending now would lose it, so nothing must go out yet.
-    expect(findCommandEnd()).toBeUndefined();
+    expect(findEnd()).toBeUndefined();
 
     idle = true;
     scheduler.notifyAgentSettled();
     await vi.advanceTimersByTimeAsync(0);
 
-    const call = findCommandEnd();
+    const call = findEnd();
     expect(call).toBeDefined();
     expect(call![0]).toBe("+alice");
-    expect(JSON.stringify(call![1].content)).toContain("don't forget");
+    expect(JSON.stringify(call![1])).toContain("don't forget");
   });
 
-  it("command_end emits as a session entry when no targetContext, never as an agent message", async () => {
-    const job = makeCommandJob({ id: "cmd-B", targetContext: undefined });
+  it("an end notification emits as a session entry when no targetContext, never as an agent message", async () => {
+    const job = makeSubprocessJob({ id: "cmd-B", targetContext: undefined });
     const storage = makeMockStorage([job]);
     const pi = makeMockPi();
-    (pi.exec as any).mockResolvedValue({ stdout: "hello\n", stderr: "", code: 0, killed: false });
+    (pi.exec as any).mockResolvedValue({ stdout: agentEndStdout("hello"), stderr: "", code: 0, killed: false });
 
     const scheduler = makeScheduler(storage, pi);
     (scheduler as any).agentRunning = true;
@@ -3668,11 +3664,10 @@ describe("notify emits unconditionally (silent-park regression)", () => {
     await executeJob(scheduler, job);
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
-    const commandEndCall = pi.appendEntry.mock.calls.find(
-      ([customType]: any[]) => customType === "scheduled_prompt_command_end"
+    const endCall = pi.appendEntry.mock.calls.find(
+      ([customType]: any[]) => customType === "scheduled_prompt_end"
     );
-    expect(commandEndCall).toBeDefined();
-    expect(commandEndCall![1]?.stdout).toBe("hello");
+    expect(endCall).toBeDefined();
     // Never an agent message: a custom message becomes a role:"user" message in
     // LLM context and gets steered into a live turn.
     expect(pi.sendMessage).not.toHaveBeenCalled();
@@ -3681,20 +3676,18 @@ describe("notify emits unconditionally (silent-park regression)", () => {
   it("falls back to sendMessage on pi builds without appendEntry", async () => {
     // appendEntry is newer surface; older hosts must keep getting notifications
     // rather than silently dropping them.
-    const job = makeCommandJob({ id: "cmd-C", targetContext: undefined });
+    const job = makeSubprocessJob({ id: "cmd-C", targetContext: undefined });
     const storage = makeMockStorage([job]);
     const pi = makeMockPi() as any;
     delete pi.appendEntry;
-    pi.exec.mockResolvedValue({ stdout: "hello\n", stderr: "", code: 0, killed: false });
+    pi.exec.mockResolvedValue({ stdout: agentEndStdout("hello"), stderr: "", code: 0, killed: false });
 
     const scheduler = makeScheduler(storage, pi);
     await executeJob(scheduler, job);
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
-    const commandEndCall = pi.sendMessage.mock.calls.find(
-      ([msg]: any[]) => msg?.customType === "scheduled_prompt_command_end"
-    );
-    expect(commandEndCall).toBeDefined();
+    const endCall = pi.sendMessage.mock.calls.find(([msg]: any[]) => isEnd(msg));
+    expect(endCall).toBeDefined();
   });
 
   it("dedicated begin/end emit without deliverAs even when agentRunning is true", async () => {
@@ -3801,12 +3794,12 @@ describe("authoritative idle-gate recovery", () => {
     expect((scheduler as any).deferredActions).toHaveLength(0);
   });
 
-  it("dispatches a command job when pi reports idle but the mirror is stuck busy", async () => {
+  it("dispatches a subprocess job when pi reports idle but the mirror is stuck busy", async () => {
     // Regression: executeJobIfLeader short-circuited command/dedicated jobs to
     // enqueueOrRunSubprocess *before* clearGateIfStale(). That gate reads the same
     // stuck `sending` mirror, so the job was parked on the module-scope queue with
     // no storage write, no output and no log — invisibly, and forever.
-    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", command: true, prompt: "echo hi" });
+    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", dedicatedContext: true, prompt: "do it" });
     const storage = makeMockStorage([job]);
     const pi = { ...makeMockPi(), isIdle: vi.fn(() => true) };
     const scheduler = makeScheduler(storage, pi as any);
@@ -3819,12 +3812,12 @@ describe("authoritative idle-gate recovery", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
     expect(getQueuedSubprocessJobIds()).not.toContain("cmd");
-    expect(pi.exec).toHaveBeenCalledWith("bash", ["-c", "echo hi"], expect.anything());
-    expect(storage.updateJob).toHaveBeenCalledWith("cmd", expect.objectContaining({ lastStatus: "running" }));
+    expect(pi.exec).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify((pi.exec as any).mock.calls[0])).toContain("do it");
   });
 
-  it("still queues a command job while pi reports genuinely busy", async () => {
-    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", command: true, prompt: "echo hi" });
+  it("still queues a subprocess job while pi reports genuinely busy", async () => {
+    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", dedicatedContext: true, prompt: "do it" });
     const storage = makeMockStorage([job]);
     const pi = { ...makeMockPi(), isIdle: vi.fn(() => false) };
     const scheduler = makeScheduler(storage, pi as any);
@@ -3839,7 +3832,7 @@ describe("authoritative idle-gate recovery", () => {
   });
 
   it("the subprocess watchdog releases a job parked behind a gate that later goes stale", async () => {
-    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", command: true, prompt: "echo hi" });
+    const job = makeJob({ id: "cmd", type: "cron", schedule: "0 0 10 * * 5", dedicatedContext: true, prompt: "do it" });
     const storage = makeMockStorage([job]);
     let idle = false;
     const pi = { ...makeMockPi(), isIdle: vi.fn(() => idle) };
@@ -3857,7 +3850,7 @@ describe("authoritative idle-gate recovery", () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
 
     expect(getQueuedSubprocessJobIds()).not.toContain("cmd");
-    expect(pi.exec).toHaveBeenCalledWith("bash", ["-c", "echo hi"], expect.anything());
+    expect(pi.exec).toHaveBeenCalledTimes(1);
   });
 
   it("does NOT recover within the post-send grace window (avoids double-fire)", async () => {
@@ -4377,70 +4370,6 @@ describe("scheduled main-session sends and subprocess jobs are mutually exclusiv
   });
 });
 
-describe("command jobs are prioritized over other scheduled work", () => {
-  function missedInterval(overrides: Partial<CronJob>): CronJob {
-    const now = Date.now();
-    return makeJob({
-      type: "interval",
-      schedule: "30m",
-      intervalMs: 30 * 60 * 1000,
-      createdAt: new Date(now - 4 * 60 * 60 * 1000).toISOString(),
-      lastRun: new Date(now - 2 * 60 * 60 * 1000).toISOString(),
-      lastStatus: "success",
-      ...overrides,
-    });
-  }
-
-  it("start() dispatches a missed command job before missed main-session and dedicated jobs stored ahead of it", async () => {
-    const main = missedInterval({ id: "main", prompt: "main task" });
-    const dedicated = missedInterval({ id: "ded", dedicatedContext: true, prompt: "background work" });
-    const command = missedInterval({ id: "cmd", command: true, prompt: "echo hi" });
-    const storage = makeMockStorage([main, dedicated, command]);
-    const pi = { ...makeMockPi(), isIdle: vi.fn(() => true) };
-    // Every subprocess hangs, so whichever dispatched first keeps the slot.
-    (pi.exec as any).mockImplementation(() => new Promise(() => {}));
-
-    const scheduler = makeScheduler(storage, pi as any);
-    scheduler.start();
-    for (let i = 0; i < 10; i++) await Promise.resolve();
-
-    expect(pi.exec).toHaveBeenCalledTimes(1);
-    expect((pi.exec.mock.calls[0] as unknown as unknown[])[1]).toEqual(["-c", "echo hi"]);
-    expect(pi.sendUserMessage).not.toHaveBeenCalled();
-    expect(getQueuedSubprocessJobIds()).toEqual(["ded"]);
-
-    (scheduler as any).stop({ reason: "quit" });
-  });
-
-  it("a command job queued behind a running subprocess jumps ahead of queued dedicated jobs", async () => {
-    const running = makeJob({ id: "running", dedicatedContext: true, prompt: "long run" });
-    const dedA = makeJob({ id: "dedA", dedicatedContext: true, prompt: "a" });
-    const dedB = makeJob({ id: "dedB", dedicatedContext: true, prompt: "b" });
-    const cmd1 = makeJob({ id: "cmd1", command: true, prompt: "echo 1" });
-    const cmd2 = makeJob({ id: "cmd2", command: true, prompt: "echo 2" });
-    const storage = makeMockStorage([running, dedA, dedB, cmd1, cmd2]);
-    const pi = makeMockPi();
-    (pi.exec as any).mockImplementation(() => new Promise(() => {}));
-
-    const scheduler = makeScheduler(storage, pi);
-    for (const job of [running, dedA, cmd1, dedB, cmd2]) {
-      await executeJob(scheduler, job);
-    }
-
-    expect(pi.exec).toHaveBeenCalledTimes(1);
-    // Commands first, FIFO within each kind.
-    expect(getQueuedSubprocessJobIds()).toEqual(["cmd1", "cmd2", "dedA", "dedB"]);
-  });
-});
-
-// ---- Timer mutations from a retired instance ----
-//
-// The tool surface (add/remove/update) is reached through the *calling session's*
-// extension instance. In RPC mode that instance's scheduler may already have been
-// retired by a later context session's start(), and scheduleJob/unscheduleJob are
-// deliberately inert once stopped — so the mutation used to land in storage and
-// nowhere else.
-
 describe("timer mutations routed from a retired scheduler instance", () => {
   function makeRetiredAndLive() {
     const storage = makeMockStorage([]);
@@ -4657,32 +4586,6 @@ describe("session replacement: a retired scheduler never touches its stale pi", 
     const argv = (piB.exec.mock.calls[0] as unknown as unknown[])[1] as string[];
     expect(argv).toEqual(expect.arrayContaining(["--mode", "json", "-p"]));
     expect(staleP.exec).toHaveBeenCalledTimes(1);
-
-    (schedulerB as any).stop({ reason: "quit" });
-  });
-
-  it("a stale-ctx refusal of a command job records nothing and hands off", async () => {
-    const job = cronJob({ id: "c", command: true, guaranteed: true, prompt: "echo hi" });
-    const storage = makeMockStorage([job]);
-    const staleP = makeStalePi();
-    const schedulerA = makeScheduler(storage, staleP);
-
-    await (schedulerA as any).executeCommandJob(job);
-    await drain();
-
-    expect(storage.addRunRecord).not.toHaveBeenCalled();
-    expect((schedulerA as any).retries.size).toBe(0);
-    expect(getQueuedSubprocessJobIds()).toContain("c");
-
-    const piB = makeMockPi();
-    const schedulerB = makeScheduler(storage, piB);
-    schedulerB.start();
-    await drain();
-
-    expect(piB.exec).toHaveBeenCalledTimes(1);
-    const bashCall = piB.exec.mock.calls[0] as unknown as unknown[];
-    expect(bashCall[0]).toBe("bash");
-    expect(bashCall[1]).toEqual(["-c", "echo hi"]);
 
     (schedulerB as any).stop({ reason: "quit" });
   });
@@ -4941,5 +4844,95 @@ describe("reasoning prefill", () => {
       deliverAs: "followUp",
       prefill: { thinking: PREFILL },
     });
+  });
+});
+
+describe("command jobs run from the system crontab, not from pi", () => {
+  function setup(jobs: CronJob[]) {
+    const storage = makeMockStorage(jobs);
+    const pi = makeMockPi();
+    const crontab = memoryCrontab("0 5 * * * /usr/bin/backup\n");
+    const spawnRunner = vi.fn();
+    const scheduler = new CronScheduler(storage as any, pi as any, pi.exec as any, crontab, spawnRunner);
+    return { storage, pi, crontab, spawnRunner, scheduler };
+  }
+  const cmd = (overrides: Partial<CronJob> = {}) =>
+    makeJob({ id: "cmd", type: "cron", schedule: "0 30 9 * * *", command: true, prompt: "echo hi", ...overrides });
+
+  afterEach(() => {
+    delete process.env.PI_SCHEDULE_NOTIFY_COMMAND;
+  });
+
+  it("start() installs command jobs in the crontab and never executes them", async () => {
+    // A missed recurring tick: an in-pi job would be caught up right now.
+    const job = cmd({ type: "interval", schedule: "5m", intervalMs: 5 * 60_000, lastRun: new Date(Date.now() - 3600_000).toISOString() });
+    const { pi, crontab, scheduler } = setup([job]);
+    scheduler.start();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+    expect(pi.exec).not.toHaveBeenCalled();
+    expect(crontab.text).toContain("/usr/bin/backup");
+    expect(crontab.text).toContain("cd '/tmp/test-cwd' &&");
+    expect(crontab.text).toContain(". 'cmd' >>");
+    (scheduler as any).stop({ reason: "quit" });
+  });
+
+  it("add/disable/remove keep the crontab in step with storage", () => {
+    const { storage, crontab, scheduler } = setup([]);
+    const job = cmd();
+    storage.addJob(job);
+    scheduler.addJob(job);
+    expect(crontab.text).toContain("30 9 * * *");
+
+    storage.updateJob(job.id, { schedule: "0 0 8 * * *" });
+    scheduler.updateJob(job.id, { ...job, schedule: "0 0 8 * * *" });
+    expect(crontab.text).toContain("0 8 * * *");
+    expect(crontab.text).not.toContain("30 9 * * *");
+
+    storage.updateJob(job.id, { enabled: false });
+    scheduler.updateJob(job.id, { ...job, enabled: false });
+    expect(crontab.text).not.toContain("'cmd'");
+
+    storage.updateJob(job.id, { enabled: true });
+    scheduler.updateJob(job.id, { ...job, enabled: true });
+    storage.removeJob(job.id);
+    scheduler.removeJob(job.id);
+    expect(crontab.text).toBe("0 5 * * * /usr/bin/backup\n");
+  });
+
+  it("reports the next run from the cron expression", () => {
+    const { scheduler } = setup([cmd()]);
+    const next = scheduler.getNextRun("cmd")!;
+    expect(next.getHours()).toBe(9);
+    expect(next.getMinutes()).toBe(30);
+  });
+
+  it("retry runs it through a detached runner instead of in pi", async () => {
+    const { pi, spawnRunner, scheduler } = setup([cmd()]);
+    expect(await scheduler.runJobNow("cmd")).toBe("fired");
+    expect(spawnRunner).toHaveBeenCalledWith("/tmp/test-cwd", "cmd");
+    expect(pi.exec).not.toHaveBeenCalled();
+  });
+
+  it("gives jobs from an RPC context the notify hook if they predate it", () => {
+    process.env.PI_SCHEDULE_NOTIFY_COMMAND = "notify-signal";
+    const { storage, scheduler } = setup([cmd({ targetContext: "+alice" }), cmd({ id: "tui" })]);
+    scheduler.start();
+    expect(storage._store.get("cmd")!.notifyCommand).toBe("notify-signal");
+    expect(storage._store.get("tui")!.notifyCommand).toBeUndefined();
+    (scheduler as any).stop({ reason: "quit" });
+  });
+
+  it("catches up a missed guaranteed once-job through the runner, and marks a plain one missed", () => {
+    const past = new Date(Date.now() - 60 * 60_000).toISOString();
+    const { storage, spawnRunner, scheduler } = setup([
+      cmd({ id: "g", type: "once", schedule: past, guaranteed: true }),
+      cmd({ id: "p", type: "once", schedule: past }),
+    ]);
+    scheduler.start();
+    expect(spawnRunner).toHaveBeenCalledWith("/tmp/test-cwd", "g");
+    expect(spawnRunner).not.toHaveBeenCalledWith("/tmp/test-cwd", "p");
+    expect(storage._store.get("p")).toMatchObject({ enabled: false, lastStatus: "error" });
+    (scheduler as any).stop({ reason: "quit" });
   });
 });

@@ -105,14 +105,14 @@ export function resolveRetryTarget(
  * How `CronScheduler.runJobNow` will actually dispatch this job, for the
  * `/schedule-prompt retry` acknowledgement.
  *
- * Must stay in lockstep with runJobNow's branches: `command` → bash subprocess,
+ * Must stay in lockstep with runJobNow's branches: `command` → detached cron-run.ts,
  * `dedicatedContext` OR `standalone` → `pi` subprocess, everything else → the
  * live agent session. The point of showing it is to make a wrong dispatch
  * visible, so it must not lie: this previously tested only `dedicatedContext`
  * and so reported both standalone and command jobs as "main session".
  */
 export function describeJobDispatch(job: CronJob): string {
-  if (job.command) return "command subprocess";
+  if (job.command) return "cron runner, outside pi";
   if (job.dedicatedContext || job.standalone) return "dedicated subprocess";
   return "main session";
 }

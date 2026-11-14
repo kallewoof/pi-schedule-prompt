@@ -54,8 +54,20 @@ export interface CronJob {
   dedicatedContext?: boolean;
   /** If true, run prompt in a dedicated subprocess like `dedicatedContext`, but keep the resulting session viewable/enterable (`/schedule-prompt enter`) and raise a persistent "reports available" indicator until viewed or dismissed. Mutually exclusive with command. */
   standalone?: boolean;
-  /** If true, the prompt is executed as a shell command via `bash -c` instead of being sent to the agent. Mutually exclusive with dedicatedContext and standalone. */
+  /**
+   * If true, the prompt is a shell command run via `bash -c` instead of being sent to
+   * the agent. Such jobs are executed by the user's real crontab (see `src/cron.ts`),
+   * never inside pi: pi only stores them and keeps the crontab in sync. Mutually
+   * exclusive with dedicatedContext and standalone.
+   */
   command?: boolean;
+  /**
+   * Shell command that receives a finished command-job run as JSON on stdin
+   * (`CommandRunNotification`). Captured from `$PI_SCHEDULE_NOTIFY_COMMAND` when
+   * the job is created, because the runner starts under cron with none of pi's
+   * environment. pi-signal-messenger sets it so output reaches `targetContext`.
+   */
+  notifyCommand?: string;
   /**
    * Reasoning prefill: the opening of the model's chain of thought when this job
    * fires, sent as the `thinking` channel of pi's response prefill. The model
@@ -202,7 +214,7 @@ export const CronToolParams = Type.Object({
   command: Type.Optional(
     Type.Boolean({
       description:
-        "If true, the prompt is executed as a shell command via `bash -c` instead of being sent to the agent. Use for reminders (`echo \"do X\"`), external side-effects (`signal-cli send ...`), or script runs — anything that doesn't need agent reasoning. Output is shown as a notification and captured for /schedule-prompt replay. Mutually exclusive with dedicatedContext.",
+        "If true, the prompt is executed as a shell command via `bash -c` instead of being sent to the agent, from the system crontab — it runs even when pi is not running. Use for reminders (`echo \"do X\"`), external side-effects (`signal-cli send ...`), or script runs — anything that doesn't need agent reasoning. Non-empty output (or a failure) is delivered to the chat the job was created from, and captured for /schedule-prompt replay. Minute resolution: cron seconds must be a single value (e.g. \"0 30 9 * * *\"), intervals whole minutes, once-times are rounded up to the minute. Mutually exclusive with dedicatedContext.",
     })
   ),
   prefill: Type.Optional(

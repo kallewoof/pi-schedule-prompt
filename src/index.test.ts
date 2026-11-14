@@ -632,7 +632,7 @@ describe("describeJobDispatch", () => {
   });
 
   it("labels a command job as a command subprocess", () => {
-    expect(describeJobDispatch(base({ command: true }))).toBe("command subprocess");
+    expect(describeJobDispatch(base({ command: true }))).toBe("cron runner, outside pi");
   });
 
   it("labels a dedicatedContext job as a dedicated subprocess", () => {
@@ -647,7 +647,7 @@ describe("describeJobDispatch", () => {
 
   it("gives command precedence, matching runJobNow's branch order", () => {
     expect(describeJobDispatch(base({ standalone: true, command: true }))).toBe(
-      "command subprocess"
+      "cron runner, outside pi"
     );
   });
 });

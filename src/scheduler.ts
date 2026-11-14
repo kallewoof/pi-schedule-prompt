@@ -1,3 +1,4 @@
+import { spawn } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -6,6 +7,38 @@ import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import type { CronJob, CronChangeEvent, RunOutputBlock, RunRecord, SessionShutdownReason } from "./types.js";
 import type { CronStorage } from "./storage.js";
 import { execSubprocess, resolvePiInvocation, type ExecFn } from "./exec.js";
+import {
+  ceilToMinute,
+  defaultCrontab,
+  defaultRunnerInvocation,
+  NOTIFY_COMMAND_ENV,
+  nextCronFire,
+  runnerCommand,
+  syncCrontab,
+  type CrontabIO,
+} from "./cron.js";
+
+// Command-mode output formatting moved to cron.ts with the runner; re-exported
+// for existing importers.
+export { formatCommandRunOutput } from "./cron.js";
+
+/**
+ * Starts `cron-run.ts` for one job outside pi (detached), for a run pi asks for
+ * explicitly — `/schedule-prompt retry`, or catching up a missed guaranteed
+ * once-job — instead of waiting for cron. Injectable for tests.
+ */
+export type CronRunnerSpawner = (cwd: string, jobId: string) => void;
+
+export const spawnCronRunner: CronRunnerSpawner = (cwd, jobId) => {
+  const inv = defaultRunnerInvocation();
+  const child = spawn(
+    "/bin/sh",
+    ["-c", `${runnerCommand(cwd, jobId, inv, ["--now"])}`],
+    { cwd, detached: true, stdio: "ignore" }
+  );
+  child.on("error", (err) => console.error(`[scheduler] failed to start cron runner for ${jobId}: ${err.message}`));
+  child.unref();
+};
 
 /**
  * Options accepted by `pi.sendUserMessage`. Named so the call sites can annotate
@@ -84,7 +117,7 @@ const OUTPUT_TAIL_BUDGET_FRACTION = 0.6;
 /**
  * How long a job may legitimately sit at `lastStatus === "running"` before a
  * startup recovery pass treats it as a crashed run. Sized just past the longest
- * a real run can live: a dedicated/command subprocess is killed at
+ * a real run can live: a dedicated subprocess is killed at
  * `DEDICATED_JOB_TIMEOUT_MS` (plus watchdog slack), and a main-session send
  * transitions out of "running" far sooner. Used only as a pid-recycling backstop
  * in `recoverStaleRunningJobs` — the primary signal is `runnerPid` liveness.
@@ -95,7 +128,7 @@ const STALE_RUNNING_MS = DEDICATED_JOB_TIMEOUT_MS + 5 * 60 * 1000;
  * Stale-slot watchdog: how often to sweep the host-wide subprocess slot, and
  * how old an in-flight entry may get before it's treated as leaked and evicted.
  *
- * `executeCommandJob`/`executeDedicatedJob` clear their in-flight entry in a
+ * `executeDedicatedJob` clears its in-flight entry in a
  * `finally`, so a normally-settling `exec` always frees the slot. But if the
  * awaited `exec` never settles (hung child, ineffective `timeout`), the entry
  * leaks and `isSubprocessSlotBusy()` stays true forever — every later command/
@@ -180,16 +213,7 @@ const inFlightDedicated = new Map<string, InFlightEntry>();
 const pendingDedicatedRetriesGlobal = new Set<string>();
 
 /**
- * Module-scope tracking of in-flight command-mode subprocesses. Parallel to
- * `inFlightDedicated`; kept separate so the dedicated-only guards in
- * `runJobNow` / `start()` don't accidentally see command jobs as dedicated
- * and skip-fire them through the wrong path.
- */
-const inFlightCommand = new Map<string, InFlightEntry>();
-const pendingCommandRetriesGlobal = new Set<string>();
-
-/**
- * Host-wide single-slot queue for dedicated + command subprocesses.
+ * Host-wide single-slot queue for dedicated subprocesses.
  *
  * Without this, two cron jobs whose schedules land on the same minute (e.g.
  * two daily routines both at 22:42) each spawn a full `pi --mode json`
@@ -209,7 +233,9 @@ const pendingCommandRetriesGlobal = new Set<string>();
  * prompt or enabled flag may have changed in storage between enqueue and
  * dispatch — we re-read at drain time.
  */
-type SubprocessKind = "dedicated" | "command";
+// Command jobs used to share this queue; they now run from the system crontab
+// (src/cron.ts), so the only subprocess kind left is a dedicated `pi` run.
+type SubprocessKind = "dedicated";
 type SubprocessQueueEntry = {
   kind: SubprocessKind;
   jobId: string;
@@ -225,21 +251,7 @@ type SubprocessQueueEntry = {
 const subprocessQueue: SubprocessQueueEntry[] = [];
 let activeScheduler: CronScheduler | null = null;
 
-/**
- * Enqueue at the back of the queue, except that a command entry goes ahead of
- * every queued dedicated entry. A shell command usually finishes almost
- * instantly while a dedicated run can hold the slot for many minutes, so
- * letting the quick ones through first costs the slow ones next to nothing.
- * Order within each kind stays FIFO.
- */
 function pushSubprocessEntry(entry: SubprocessQueueEntry): void {
-  if (entry.kind === "command") {
-    const firstDedicated = subprocessQueue.findIndex((e) => e.kind === "dedicated");
-    if (firstDedicated !== -1) {
-      subprocessQueue.splice(firstDedicated, 0, entry);
-      return;
-    }
-  }
   subprocessQueue.push(entry);
 }
 
@@ -261,7 +273,7 @@ export function isStaleCtxError(err: unknown): boolean {
 }
 
 function isSubprocessSlotBusy(): boolean {
-  return inFlightDedicated.size > 0 || inFlightCommand.size > 0;
+  return inFlightDedicated.size > 0;
 }
 
 /** Snapshot of the global subprocess queue for `/schedule-prompt ps`. */
@@ -279,9 +291,6 @@ export function __resetSubprocessStateForTests(): void {
   for (const entry of inFlightDedicated.values()) entry.controller.abort();
   inFlightDedicated.clear();
   pendingDedicatedRetriesGlobal.clear();
-  for (const entry of inFlightCommand.values()) entry.controller.abort();
-  inFlightCommand.clear();
-  pendingCommandRetriesGlobal.clear();
   subprocessQueue.length = 0;
   activeScheduler = null;
 }
@@ -293,10 +302,7 @@ export interface DedicatedActivity {
 }
 
 export function getDedicatedActivity(): DedicatedActivity {
-  const inFlight = [
-    ...Array.from(inFlightDedicated.values()),
-    ...Array.from(inFlightCommand.values()),
-  ].map((e) => ({
+  const inFlight = Array.from(inFlightDedicated.values()).map((e) => ({
     jobId: e.jobId,
     jobName: e.jobName,
     prompt: e.prompt,
@@ -304,7 +310,6 @@ export function getDedicatedActivity(): DedicatedActivity {
   }));
   const queuedRetries = [
     ...Array.from(pendingDedicatedRetriesGlobal),
-    ...Array.from(pendingCommandRetriesGlobal),
     ...subprocessQueue.map((e) => e.jobId),
   ];
   return { inFlight, queuedRetries };
@@ -437,11 +442,22 @@ export class CronScheduler {
    * src/exec.ts. Injectable so tests can supply a fake.
    */
   private readonly exec: ExecFn;
+  /** The user's crontab, which executes command jobs. See src/cron.ts. */
+  private readonly crontab: CrontabIO;
+  private readonly spawnRunner: CronRunnerSpawner;
 
-  constructor(storage: CronStorage, pi: ExtensionAPI, exec: ExecFn = execSubprocess) {
+  constructor(
+    storage: CronStorage,
+    pi: ExtensionAPI,
+    exec: ExecFn = execSubprocess,
+    crontab: CrontabIO = defaultCrontab(),
+    spawnRunner: CronRunnerSpawner = spawnCronRunner
+  ) {
     this.storage = storage;
     this.pi = pi;
     this.exec = exec;
+    this.crontab = crontab;
+    this.spawnRunner = spawnRunner;
     this.leaderPidPath = path.join(storage.getPiDir(), "leader.pid");
   }
 
@@ -465,16 +481,13 @@ export class CronScheduler {
     // reflect the resets and the loop below sees the recovered "error" status.
     this.recoverStaleRunningJobs(now);
     this.purgePhantomStaleCtxRuns();
-    // Command jobs first: whichever due job dispatches first takes the single
-    // scheduled-run slot and the rest wait behind it, and a shell command
-    // usually finishes almost instantly whereas a main-session send or dedicated
-    // run can hold the slot for minutes. Matters most for the burst of missed
-    // jobs caught up below on startup.
-    const allJobs = this.storage.getAllJobs();
-    const ordered = [...allJobs.filter((j) => j.command), ...allJobs.filter((j) => !j.command)];
+    // Command jobs belong to the system crontab, not to this process: bring the
+    // crontab in line with storage (this is also what migrates jobs created
+    // before command jobs moved to cron) and leave them out of the timer setup.
+    this.reconcileCommandJobs(now);
 
-    for (const job of ordered) {
-      if (!job.enabled) continue;
+    for (const job of this.storage.getAllJobs()) {
+      if (!job.enabled || job.command) continue;
 
       // Don't double-fire a dedicated job whose subprocess survived a session
       // swap and is still running in a prior scheduler instance's promise.
@@ -484,11 +497,6 @@ export class CronScheduler {
         if (job.type !== "once") this.scheduleJob(job);
         continue;
       }
-      if (job.command && inFlightCommand.has(job.id)) {
-        if (job.type !== "once") this.scheduleJob(job);
-        continue;
-      }
-
       if (this.isMissed(job, now)) {
         // `lastStatus === "running"` means another scheduler instance — typically
         // the parent pi that spawned us via `pi --mode json -p` — is currently
@@ -556,7 +564,7 @@ export class CronScheduler {
    *
    * A run sets `"running"` synchronously and only writes a terminal status once
    * it settles. If the owning process dies first — host crash, kill, or the
-   * AbortError paths in `executeDedicatedJob`/`executeCommandJob` that return
+   * AbortError paths in `executeDedicatedJob` that return
    * without touching storage — the job is left stuck at `"running"` forever.
    * `start()` deliberately refuses to re-fire a `"running"` job (grandchild
    * fork-bomb protection), so without this pass it never auto-recovers.
@@ -573,7 +581,7 @@ export class CronScheduler {
       if (job.lastStatus !== "running") continue;
       // Genuinely running in THIS process (a subprocess that survived a session
       // swap) — the module-scope in-flight maps are the authoritative signal.
-      if (inFlightDedicated.has(job.id) || inFlightCommand.has(job.id)) continue;
+      if (inFlightDedicated.has(job.id)) continue;
       // A recorded owner that is still alive AND a run that started within the
       // max run window means the run is genuinely in progress elsewhere (e.g. the
       // live parent pi that spawned us). runStartedAt (not lastRun, which records
@@ -585,7 +593,9 @@ export class CronScheduler {
       // Otherwise: no owner recorded (pre-existing stuck jobs), owner dead, or
       // overdue past any legitimate run → the run failed. Reset to "error" so
       // start()'s guaranteed-retry / missed-catch-up handling takes over.
-      this.storage.updateJob(job.id, { lastStatus: "error" });
+      // runnerPid goes too: cron-run treats a live runnerPid as "this job is
+      // still held", and a dead runner's pid can be recycled.
+      this.storage.updateJob(job.id, { lastStatus: "error", runnerPid: undefined, runStartedAt: undefined });
       const recovered = this.storage.getJob(job.id);
       if (recovered) this.emitChange({ type: "update", job: recovered });
     }
@@ -662,7 +672,7 @@ export class CronScheduler {
   sweepStaleSubprocesses(): void {
     const now = Date.now();
     let evicted = false;
-    for (const map of [inFlightDedicated, inFlightCommand]) {
+    for (const map of [inFlightDedicated]) {
       for (const [jobId, entry] of map) {
         const ageMs = now - new Date(entry.startTime).getTime();
         if (ageMs > SUBPROCESS_STALE_MS) {
@@ -746,18 +756,13 @@ export class CronScheduler {
       }
       inFlightDedicated.clear();
       pendingDedicatedRetriesGlobal.clear();
-      for (const entry of inFlightCommand.values()) {
-        entry.controller.abort();
-      }
-      inFlightCommand.clear();
-      pendingCommandRetriesGlobal.clear();
       subprocessQueue.length = 0;
     }
     if (activeScheduler === this) {
       activeScheduler = null;
     }
-    // On session-replace: leave inFlightDedicated, inFlightCommand and their
-    // pending-retry sets alone so old subprocesses run to completion and any
+    // On session-replace: leave inFlightDedicated and its
+    // pending-retry set alone so old subprocesses run to completion and any
     // user-queued retry survives the swap.
   }
 
@@ -788,11 +793,15 @@ export class CronScheduler {
     if (job.enabled) {
       this.timerOwner().scheduleJob(job);
     }
+    if (job.command) this.syncCommandCrontab();
     this.emitChange({ type: "add", job });
   }
 
   removeJob(id: string): void {
     this.timerOwner().unscheduleJob(id);
+    // Unconditional: the job is already gone from storage, so we can't tell
+    // whether it was a command job — and a no-op sync doesn't write.
+    this.syncCommandCrontab();
     this.emitChange({ type: "remove", jobId: id });
   }
 
@@ -802,7 +811,73 @@ export class CronScheduler {
     if (updated.enabled) {
       owner.scheduleJob(updated);
     }
+    // Also when a job just stopped being a command job: its entry must go.
+    this.syncCommandCrontab();
     this.emitChange({ type: "update", job: updated });
+  }
+
+  /**
+   * Rewrite this workspace's crontab block from storage (see src/cron.ts).
+   * Command jobs are executed by cron, so this — not a timer — is what makes a
+   * command job run, stop, or change schedule. Failures are logged and surfaced
+   * as a job error rather than thrown: the storage change already happened and
+   * the next sync (any later CRUD, or the next start()) will retry.
+   */
+  syncCommandCrontab(): void {
+    const jobs = this.storage.getAllJobs();
+    try {
+      const { skipped } = syncCrontab(this.storage.getCwd(), jobs, { io: this.crontab });
+      for (const { job, error } of skipped) {
+        console.error(`[scheduler] command job "${job.name}" (${job.id}) not installed in crontab: ${error}`);
+        this.emitChange({ type: "error", jobId: job.id, error: `Not installed in crontab: ${error}` });
+      }
+    } catch (error) {
+      // Nothing to install (e.g. a host without `crontab` that never had command
+      // jobs): not worth an error on every start().
+      if (!jobs.some((j) => j.command && j.enabled)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      console.error(`[scheduler] crontab sync failed: ${message}`);
+      for (const job of jobs) {
+        if (job.command && job.enabled) {
+          this.emitChange({ type: "error", jobId: job.id, error: `crontab sync failed: ${message}` });
+        }
+      }
+    }
+  }
+
+  /**
+   * start()-time housekeeping for command jobs, then a crontab sync.
+   *
+   * - Jobs created by a Signal (or other RPC) context before notify hooks existed
+   *   get this process's hook, so their output keeps reaching that chat.
+   * - A once-job whose minute passed with no run (the machine was off, or it was
+   *   created before command jobs moved to cron and pi was down) would otherwise
+   *   sit in the crontab until the same date next year. Same policy as in-pi
+   *   once-jobs: guaranteed → run it now (through the runner, not in pi), else
+   *   mark it missed.
+   */
+  private reconcileCommandJobs(now: Date): void {
+    const hook = process.env[NOTIFY_COMMAND_ENV];
+    for (const job of this.storage.getAllJobs()) {
+      if (!job.command) continue;
+      if (hook && job.targetContext && !job.notifyCommand) {
+        this.storage.updateJob(job.id, { notifyCommand: hook });
+      }
+      if (!job.enabled || job.type !== "once" || job.lastStatus === "running") continue;
+      const target = ceilToMinute(new Date(job.schedule).getTime());
+      // Two minutes of grace: cron may be firing it right now.
+      if (isNaN(target) || now.getTime() < target + 2 * 60_000) continue;
+      const neverRan = !job.lastRun;
+      const failedGuaranteed = !!job.guaranteed && job.lastStatus === "error";
+      if (!neverRan && !failedGuaranteed) continue;
+      if (job.guaranteed) {
+        this.spawnRunner(this.storage.getCwd(), job.id);
+      } else {
+        this.storage.updateJob(job.id, { enabled: false, lastStatus: "error", lastRun: now.toISOString() });
+        this.emitChange({ type: "error", jobId: job.id, error: "Missed one-time job (not guaranteed)" });
+      }
+    }
+    this.syncCommandCrontab();
   }
 
   getNextRun(jobId: string): Date | null {
@@ -815,6 +890,11 @@ export class CronScheduler {
     const owner = this.timerOwner();
     if (owner !== this) return owner.getNextRun(jobId);
     const cron = this.jobs.get(jobId);
+    if (!cron) {
+      // Command jobs have no timer here — cron decides when they run.
+      const stored = this.storage.getJob(jobId);
+      if (stored?.command) return nextCronFire(stored);
+    }
     if (cron) {
       const next = cron.nextRun();
       return next || null;
@@ -1135,6 +1215,8 @@ export class CronScheduler {
     // when it fires, `this.pi` is a ctx pi-mono has invalidated. This is the
     // single choke point for every timer that reaches executeJobIfLeader.
     if (this.stopped) return;
+    // Command jobs run from the system crontab (syncCommandCrontab), never here.
+    if (job.command) return;
     try {
       if (job.type === "interval" && job.intervalMs) {
         this.intervalAnchors.set(job.id, Date.now());
@@ -1197,8 +1279,11 @@ export class CronScheduler {
     if (this.stopped) return;
     const diskJobs = this.storage.getAllJobs();
     const diskIds = new Set(diskJobs.map((j) => j.id));
+    // The child may have added/removed command jobs too; those live in cron.
+    this.syncCommandCrontab();
 
     for (const job of diskJobs) {
+      if (job.command) continue;
       // A retry timer (`this.retries`) means the scheduler is already
       // managing this job through the guaranteed-retry path; adding a
       // normal timer would double-fire after the retry interval.
@@ -1290,17 +1375,13 @@ export class CronScheduler {
       pendingDedicatedRetriesGlobal.add(jobId);
       return "queued";
     }
-    if (job.command && inFlightCommand.has(jobId)) {
-      // Same survival logic as dedicated jobs above — a command run that
-      // outlived a session swap will re-fire itself on completion.
-      pendingCommandRetriesGlobal.add(jobId);
-      return "queued";
+    if (job.command) {
+      // Run it the way cron would, just now: a detached runner, not this process.
+      this.spawnRunner(this.storage.getCwd(), jobId);
+      return "fired";
     }
     if (job.dedicatedContext || job.standalone) {
       return this.enqueueOrRunSubprocess("dedicated", job) === "fired" ? "fired" : "queued";
-    }
-    if (job.command) {
-      return this.enqueueOrRunSubprocess("command", job) === "fired" ? "fired" : "queued";
     }
     await this.executeJobIfLeader(job);
     return "fired";
@@ -1330,8 +1411,7 @@ export class CronScheduler {
     // later queued job would dispatch through its stale `pi`.
     if (activeScheduler === null && !this.stopped) activeScheduler = this;
 
-    const inFlight = kind === "dedicated" ? inFlightDedicated : inFlightCommand;
-    if (inFlight.has(job.id)) return "skipped";
+    if (inFlightDedicated.has(job.id)) return "skipped";
     if (subprocessQueue.some((e) => e.jobId === job.id)) return "queued";
 
     // L2: retired — park it for the live scheduler instead of dispatching here.
@@ -1349,11 +1429,7 @@ export class CronScheduler {
       this.emitChange({ type: "fire", job });
       return "queued";
     }
-    if (kind === "dedicated") {
-      void this.executeDedicatedJob(job);
-    } else {
-      void this.executeCommandJob(job);
-    }
+    void this.executeDedicatedJob(job);
     return "fired";
   }
 
@@ -1388,11 +1464,7 @@ export class CronScheduler {
       // yet a retry requested while it ran must still be able to run).
       const fresh = sched.storage.getJob(next.jobId) ?? next.snapshot;
       if (!fresh || !fresh.enabled) continue;
-      if (next.kind === "dedicated") {
-        void sched.executeDedicatedJob(fresh);
-      } else {
-        void sched.executeCommandJob(fresh);
-      }
+      void sched.executeDedicatedJob(fresh);
     }
     // Nothing launched and the slot is now free (queue empty or blocked only by a
     // main send that has since settled): wake the main-session deferred queue, in
@@ -1552,13 +1624,8 @@ export class CronScheduler {
     // command/dedicated jobs vanish silently and permanently, while ordinary
     // jobs recovered here on their next tick.
     this.clearGateIfStale();
-    if (job.command) {
-      // Shell command — runs in a child process, never invokes the agent.
-      // Routed through the host-wide subprocess queue so it doesn't run in
-      // parallel with another dedicated or command subprocess.
-      this.enqueueOrRunSubprocess("command", job);
-      return;
-    }
+    // Command jobs run from the system crontab; nothing in pi fires them.
+    if (job.command) return;
     if (job.dedicatedContext || job.standalone) {
       // Runs in an isolated subprocess — does not block the main agent, but
       // is host-serialized against other dedicated/command runs to keep API
@@ -1579,7 +1646,7 @@ export class CronScheduler {
     // undefined on runtimes without isIdle, so legacy behaviour is preserved.
     if (this.agentRunning || this.retrying || this.sending || this.piReportsIdle() === false || isSubprocessSlotBusy()) {
       // Block new sends while the agent is active or a send/retry is in-flight, or
-      // while a dedicated/command subprocess is running — scheduled main-session
+      // while a dedicated subprocess is running — scheduled main-session
       // sends and subprocess jobs are mutually exclusive (only one scheduled job
       // runs at a time). Drained when the subprocess finishes (drainSubprocessQueue).
       if (!this.deferredActions.some((a) => a.type === "send" && a.job.id === job.id)) {
@@ -1842,10 +1909,8 @@ export class CronScheduler {
     const current = this.storage.getJob(jobId);
     if (!current || !current.enabled || !current.guaranteed) return;
 
-    if (current.command) {
-      this.enqueueOrRunSubprocess("command", current);
-      return;
-    }
+    // Command jobs retry inside cron-run.ts, not here.
+    if (current.command) return;
     // `standalone` belongs here too: it runs in a subprocess exactly like
     // `dedicatedContext` (see executeJobIfLeader, runJobNow and start()'s triage,
     // which all test both flags). Omitting it sent a failed standalone retry down
@@ -2317,170 +2382,6 @@ export class CronScheduler {
     this.drainSubprocessQueue();
   }
 
-  /**
-   * Execute a command-mode job: run `bash -c <prompt>` in a child process,
-   * notify start/end with captured stdout/stderr, and record the run for replay.
-   * Does NOT route through the agent — command jobs are pure side-effects
-   * (reminders via `echo`, external sends, script runs, etc.) and never block
-   * or interleave with main-session gating (`sending`/`agentRunning`/`retrying`).
-   */
-  private async executeCommandJob(job: CronJob): Promise<void> {
-    // Cross-instance dedup — same reasoning as executeDedicatedJob.
-    if (inFlightCommand.has(job.id)) return;
-    // L2: retired — hand off, same as executeDedicatedJob.
-    if (this.stopped) {
-      this.handOffSubprocessJob("command", job.id, { snapshot: job });
-      return;
-    }
-
-    const startTime = new Date().toISOString();
-    const controller = new AbortController();
-    inFlightCommand.set(job.id, {
-      controller,
-      jobId: job.id,
-      jobName: job.name,
-      prompt: job.prompt,
-      startTime,
-    });
-
-    // command_end carries the captured stdout/stderr of the bash run and is the
-    // ONLY way the user (or the Signal bridge) ever learns the command produced
-    // output — so it must be emitted immediately and unconditionally, never
-    // queued behind an agent turn that may never come. notifyJobStatus() delivers
-    // it as a session entry on the bound session, which renders inline even while
-    // the agent is streaming and never enters LLM context. See notifyJobStatus().
-    const notify = (customType: string, text: string, details: Record<string, unknown>) =>
-      this.notifyJobStatus(job, customType, text, details);
-
-    // No begin notification for command jobs — they're typically short and
-    // the running state is already visible in the widget (status: running)
-    // and /schedule-prompt ps. A separate begin message just adds noise.
-    this.storage.updateJob(job.id, { lastStatus: "running", runnerPid: process.pid, runStartedAt: startTime });
-    this.emitChange({ type: "fire", job });
-
-    let status: "success" | "error" = "success";
-    let output = "";
-    let stdout = "";
-    let stderr = "";
-    let exitCode: number | null = null;
-    let killed = false;
-    let staleCtx = false;
-    const startMs = Date.now();
-
-    try {
-      const result = await this.exec("bash", ["-c", job.prompt], {
-        cwd: this.storage.getCwd(),
-        signal: controller.signal,
-        timeout: DEDICATED_JOB_TIMEOUT_MS,
-        maxBuffer: SUBPROCESS_MAX_OUTPUT_CHARS,
-      });
-      const durationS = Math.round((Date.now() - startMs) / 1000);
-      stdout = result.stdout;
-      stderr = result.stderr;
-      exitCode = result.code;
-      killed = result.killed;
-      output = formatCommandRunOutput(stdout, stderr, exitCode, killed, durationS);
-      status = exitCode === 0 && !killed ? "success" : "error";
-    } catch (error) {
-      if ((error as Error & { name?: string }).name === "AbortError") {
-        // Aborted (host quit or stale-slot watchdog eviction) — exit without
-        // updating storage, but still free + drain the slot so a queued job
-        // can dispatch instead of stalling behind this aborted run.
-        inFlightCommand.delete(job.id);
-        this.drainSubprocessQueue();
-        return;
-      }
-      if (isStaleCtxError(error)) {
-        // Never spawned — see the dedicated twin for the full reasoning.
-        staleCtx = true;
-      } else {
-        const durationS = Math.round((Date.now() - startMs) / 1000);
-        const errMsg = error instanceof Error ? error.message : String(error);
-        stderr = errMsg;
-        output = `[exit=? killed=? duration=${durationS}s]\n[error]\n${errMsg}`;
-        status = "error";
-      }
-    } finally {
-      inFlightCommand.delete(job.id);
-    }
-
-    if (staleCtx) {
-      console.warn(
-        `[scheduler] command job "${job.name}" (${job.id}) never started: stale ctx after ` +
-          `session replacement — rolling back and handing off to the live scheduler`
-      );
-      this.rollbackRunClaim(job);
-      this.handOffSubprocessJob("command", job.id, { snapshot: job });
-      return;
-    }
-
-    const runId = this.captureRunRecordFromOutput(job, output, status, startTime);
-
-    if (job.type === "once") {
-      if (status === "success" || !job.guaranteed) {
-        this.storage.removeJob(job.id);
-        this.emitChange({ type: "remove", jobId: job.id });
-      } else {
-        this.storage.updateJob(job.id, { lastStatus: "error" });
-        this.emitChange({ type: "error", jobId: job.id, error: "Command failed (retrying in 10m)" });
-        this.scheduleRetryTimer(job.id);
-      }
-    } else {
-      const nextRun = this.getNextRun(job.id);
-      this.storage.updateJob(job.id, {
-        lastRun: new Date().toISOString(),
-        lastStatus: status,
-        runCount: job.runCount + 1,
-        nextRun: nextRun?.toISOString(),
-      });
-      this.emitChange({ type: "fire", job });
-      if (status === "error" && job.guaranteed) {
-        this.scheduleRetryTimer(job.id);
-      }
-    }
-
-    // Silent-success: if the command exited 0 with no stdout or stderr,
-    // skip the notification entirely. Frequent housekeeping jobs ("nothing
-    // to do") shouldn't spam the session. Run history still records the run,
-    // and /schedule-prompt replay can surface it on demand.
-    const trimmedStdout = stdout.replace(/\s+$/, "");
-    const trimmedStderr = stderr.replace(/\s+$/, "");
-    const shouldNotify = status === "error" || trimmedStdout !== "" || trimmedStderr !== "";
-    if (shouldNotify) {
-      // Body is a fallback for hosts that don't render via the registered
-      // `scheduled_prompt_command_end` renderer. The renderer reads the
-      // structured fields in `details` for a streamlined display.
-      const endTime = new Date().toISOString();
-      notify(
-        "scheduled_prompt_command_end",
-        output,
-        {
-          jobId: job.id,
-          runId,
-          jobName: job.name,
-          status,
-          exitCode,
-          killed,
-          stdout: trimmedStdout,
-          stderr: trimmedStderr,
-          startTime,
-          endTime,
-        }
-      );
-    }
-
-    if (pendingCommandRetriesGlobal.has(job.id)) {
-      pendingCommandRetriesGlobal.delete(job.id);
-      // Route through the live scheduler — see executeDedicatedJob's twin.
-      this.handOffSubprocessJob("command", job.id, { priority: "front", snapshot: job });
-      return;
-    }
-
-    // Slot is free — drain the next queued job. See executeDedicatedJob's
-    // matching call for the rationale.
-    this.drainSubprocessQueue();
-  }
-
   private captureRunRecordFromOutput(
     job: CronJob,
     output: string,
@@ -2721,27 +2622,6 @@ export class CronScheduler {
  * Always emits a diagnostic header so empty/timeout runs aren't blank.
  * Parses `pi --mode json` JSONL stdout to render thinking, tool calls, and tool results.
  */
-/**
- * Format command-mode run output for notifications and run history.
- * Plain bash stdout/stderr — no JSON parsing or message reconstruction.
- */
-export function formatCommandRunOutput(
-  stdout: string,
-  stderr: string,
-  code: number,
-  killed: boolean,
-  durationS: number
-): string {
-  const header = `[exit=${code} killed=${killed} duration=${durationS}s]`;
-  const sections: string[] = [header];
-  const out = stdout.replace(/\s+$/, "");
-  const err = stderr.replace(/\s+$/, "");
-  if (out) sections.push(`[stdout]\n${out}`);
-  if (err) sections.push(`[stderr]\n${err}`);
-  if (!out && !err) sections.push("(no output)");
-  return sections.join("\n");
-}
-
 export function formatDedicatedRunOutput(
   stdout: string,
   stderr: string,
