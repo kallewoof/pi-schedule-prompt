@@ -2668,39 +2668,60 @@ export function formatDedicatedRunOutput(
   // Fall back to reconstructing message state from message_*/turn_end events
   // when the stream was cut off before agent_end (e.g. timeout kill).
   //
-  // CRITICAL: each streaming `message_update` event carries a snapshot of the
-  // *same* logical message with growing content. Naively pushing every event's
-  // `message` produces N copies of the same logical message, each rendered
-  // separately. A single timed-out run with 5000+ thinking deltas produced 27 MB
-  // of duplicated `[thinking]` blocks before this dedup. We collapse runs of
-  // updates per logical message into a single final state.
+  // Every `message_update` belongs to the message the last `message_start` opened,
+  // so updates are folded into that one open message rather than pushed: pushing
+  // per event once turned a timed-out run with 5000+ thinking deltas into 27 MB
+  // of duplicated `[thinking]` blocks.
+  //
+  // Current pi sends only the delta (`assistantMessageEvent`) on `message_update`;
+  // the open message is rebuilt from it (see applyAssistantMessageEvent). Older pi
+  // sent a cumulative `message` snapshot instead, which simply replaces the open
+  // message.
   if (!messagesToRender) {
     const closedMessages: Array<Record<string, unknown>> = [];
     let openMessage: Record<string, unknown> | null = null;
+    let partialToolArgs = new Map<number, string>();
+    // Whether a message_end has closed a message since the current turn began.
+    let closedThisTurn = false;
     for (const ev of events) {
       const t = ev["type"];
       if (t === "message_start") {
         if (openMessage) closedMessages.push(openMessage);
-        openMessage = (ev["message"] as Record<string, unknown> | undefined) ?? null;
+        const m = ev["message"] as Record<string, unknown> | undefined;
+        openMessage = m ? copyMessage(m) : null;
+        partialToolArgs = new Map();
       } else if (t === "message_update") {
         const m = ev["message"] as Record<string, unknown> | undefined;
-        if (m) openMessage = m; // replace with latest snapshot of the same message
+        const delta = ev["assistantMessageEvent"] as Record<string, unknown> | undefined;
+        if (m) {
+          openMessage = m; // legacy: latest snapshot of the same message
+        } else if (delta) {
+          openMessage ??= { role: "assistant", content: [] };
+          openMessage = applyAssistantMessageEvent(openMessage, delta, partialToolArgs);
+        }
       } else if (t === "message_end") {
         const m = ev["message"] as Record<string, unknown> | undefined;
         if (m) closedMessages.push(m);
         else if (openMessage) closedMessages.push(openMessage);
         openMessage = null;
+        closedThisTurn = true;
+      } else if (t === "turn_start") {
+        closedThisTurn = false;
       } else if (t === "turn_end") {
-        // turn_end carries the assistant message + toolResults; useful when
-        // individual message_end events were dropped.
-        const m = ev["message"] as Record<string, unknown> | undefined;
-        if (m && !closedMessages.includes(m)) closedMessages.push(m);
-        const toolResults = ev["toolResults"];
-        if (Array.isArray(toolResults)) {
-          for (const tr of toolResults as Array<Record<string, unknown>>) {
-            closedMessages.push(tr);
+        // turn_end repeats the turn's assistant message and tool results. Use them
+        // only when the turn's own message_end events were dropped; otherwise they
+        // are already in closedMessages, and every finished turn renders twice.
+        if (!closedThisTurn) {
+          const m = ev["message"] as Record<string, unknown> | undefined;
+          if (m) closedMessages.push(m);
+          const toolResults = ev["toolResults"];
+          if (Array.isArray(toolResults)) {
+            for (const tr of toolResults as Array<Record<string, unknown>>) {
+              closedMessages.push(tr);
+            }
           }
         }
+        closedThisTurn = false;
       }
     }
     if (openMessage) closedMessages.push(openMessage);
@@ -2733,6 +2754,107 @@ export function formatDedicatedRunOutput(
     sessionId,
     tailSnippet,
   };
+}
+
+/** Copy a message deeply enough that applying deltas never mutates the parsed event. */
+function copyMessage(message: Record<string, unknown>): Record<string, unknown> {
+  const content = message["content"];
+  return {
+    ...message,
+    content: Array.isArray(content)
+      ? content.map((block) => (block && typeof block === "object" ? { ...(block as object) } : block))
+      : content,
+  };
+}
+
+/**
+ * Apply one streaming `assistantMessageEvent` from `pi --mode json` to the open
+ * assistant message and return it. The wire format carries deltas only, so this is
+ * how a run killed mid-stream still shows what the model had produced.
+ *
+ * `*_end`, `done` and `error` carry the finished block or message and replace what
+ * the deltas built. Tool-call arguments stream as partial JSON text, accumulated in
+ * `partialToolArgs` (per content index) and shown parsed once they parse, raw before.
+ */
+export function applyAssistantMessageEvent(
+  message: Record<string, unknown>,
+  event: Record<string, unknown>,
+  partialToolArgs: Map<number, string>
+): Record<string, unknown> {
+  const type = event["type"];
+  if (type === "done" && event["message"] && typeof event["message"] === "object") {
+    return event["message"] as Record<string, unknown>;
+  }
+  if (type === "error" && event["error"] && typeof event["error"] === "object") {
+    return event["error"] as Record<string, unknown>;
+  }
+
+  const index = event["contentIndex"];
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0) return message;
+  if (!Array.isArray(message["content"])) message["content"] = [];
+  const content = message["content"] as Array<Record<string, unknown>>;
+  // No holes: messagesToBlocks reads every entry. Empty text blocks render as nothing.
+  while (content.length < index) content.push({ type: "text", text: "" });
+
+  // Returns the block at `index`, (re)starting it when it is missing or of another kind.
+  const blockOf = (kind: "text" | "thinking"): Record<string, unknown> => {
+    const existing = content[index];
+    if (existing && existing["type"] === kind && typeof existing[kind] === "string") return existing;
+    const block = { type: kind, [kind]: "" };
+    content[index] = block;
+    return block;
+  };
+  const delta = typeof event["delta"] === "string" ? (event["delta"] as string) : "";
+
+  switch (type) {
+    case "text_start":
+      blockOf("text");
+      break;
+    case "text_delta":
+      blockOf("text")["text"] += delta;
+      break;
+    case "text_end":
+      if (typeof event["content"] === "string") blockOf("text")["text"] = event["content"];
+      break;
+    case "thinking_start":
+      blockOf("thinking");
+      break;
+    case "thinking_delta":
+      blockOf("thinking")["thinking"] += delta;
+      break;
+    case "thinking_end":
+      if (typeof event["content"] === "string") blockOf("thinking")["thinking"] = event["content"];
+      break;
+    case "toolcall_start":
+      partialToolArgs.set(index, "");
+      content[index] = {
+        type: "toolCall",
+        id: event["id"],
+        name: typeof event["toolName"] === "string" ? event["toolName"] : "?",
+        arguments: {},
+      };
+      break;
+    case "toolcall_delta": {
+      const json = (partialToolArgs.get(index) ?? "") + delta;
+      partialToolArgs.set(index, json);
+      const existing = content[index];
+      const block = existing && existing["type"] === "toolCall" ? existing : { type: "toolCall", name: "?" };
+      try {
+        block["arguments"] = JSON.parse(json);
+      } catch {
+        block["arguments"] = json;
+      }
+      content[index] = block;
+      break;
+    }
+    case "toolcall_end":
+      partialToolArgs.delete(index);
+      if (event["toolCall"] && typeof event["toolCall"] === "object") {
+        content[index] = event["toolCall"] as Record<string, unknown>;
+      }
+      break;
+  }
+  return message;
 }
 
 /**

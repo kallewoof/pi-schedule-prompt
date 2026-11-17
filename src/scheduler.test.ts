@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import {
+  applyAssistantMessageEvent,
   CronScheduler,
   defaultResumableSessionDir,
   detectFailureHint,
@@ -2701,6 +2702,134 @@ describe("formatDedicatedRunOutput dedups streaming message_update events (Bug 4
     const { output } = formatDedicatedRunOutput(stdout, "", 143, true, 300);
     expect(output).toContain("first turn");
     expect(output).toContain("second turn (partial)");
+  });
+});
+
+// ---- formatDedicatedRunOutput: delta-only message_update (current pi wire format) ----
+//
+// pi's JSON protocol sends `message_update` as `{ type, usage, assistantMessageEvent }`:
+// the cumulative `message` snapshot the fallback above was written against is gone, so a
+// run killed before message_end has to be rebuilt from message_start plus the deltas.
+
+describe("formatDedicatedRunOutput rebuilds a killed run from streaming deltas", () => {
+  const update = (assistantMessageEvent: Record<string, unknown>) =>
+    JSON.stringify({ type: "message_update", usage: {}, assistantMessageEvent });
+  const assistantStart = JSON.stringify({ type: "message_start", message: { role: "assistant", content: [] } });
+
+  it("keeps the thinking and text streamed before the kill", () => {
+    const stdout = [
+      JSON.stringify({ type: "agent_start" }),
+      assistantStart,
+      update({ type: "start" }),
+      update({ type: "thinking_start", contentIndex: 0 }),
+      ...Array.from({ length: 50 }, () => update({ type: "thinking_delta", contentIndex: 0, delta: "thought " })),
+      update({ type: "thinking_end", contentIndex: 0, content: "thought ".repeat(50) }),
+      update({ type: "text_start", contentIndex: 1 }),
+      update({ type: "text_delta", contentIndex: 1, delta: "The answer " }),
+      update({ type: "text_delta", contentIndex: 1, delta: "is forty" }),
+      // Killed here: no text_end, message_end, or agent_end.
+    ].join("\n");
+
+    const { output, blocks, hasAgentEnd } = formatDedicatedRunOutput(stdout, "", 143, true, 300);
+
+    expect(hasAgentEnd).toBe(false);
+    expect((output.match(/\[thinking\]/g) ?? []).length).toBe(1);
+    expect(output).toContain("thought ".repeat(50).trim());
+    expect(blocks[blocks.length - 1]).toEqual({ kind: "assistant", text: "The answer is forty" });
+  });
+
+  it("shows a tool call's partial arguments, then the finished call once toolcall_end arrives", () => {
+    const partial = [
+      assistantStart,
+      update({ type: "toolcall_start", contentIndex: 0, id: "call_1", toolName: "bash" }),
+      update({ type: "toolcall_delta", contentIndex: 0, delta: '{"command":' }),
+      update({ type: "toolcall_delta", contentIndex: 0, delta: '"ls -la' }),
+    ];
+    const cut = formatDedicatedRunOutput(partial.join("\n"), "", 143, true, 300);
+    expect(cut.blocks).toEqual([{ kind: "toolCall", name: "bash", args: JSON.stringify('{"command":"ls -la') }]);
+
+    const finished = [
+      ...partial,
+      update({ type: "toolcall_delta", contentIndex: 0, delta: '"}' }),
+      update({
+        type: "toolcall_end",
+        contentIndex: 0,
+        toolCall: { type: "toolCall", id: "call_1", name: "bash", arguments: { command: "ls -la" } },
+      }),
+    ];
+    const done = formatDedicatedRunOutput(finished.join("\n"), "", 143, true, 300);
+    expect(done.blocks).toEqual([{ kind: "toolCall", name: "bash", args: '{"command":"ls -la"}' }]);
+  });
+
+  it("renders each completed turn once and the interrupted turn's partial text", () => {
+    const toolCall = { type: "toolCall", id: "call_1", name: "read", arguments: { path: "a.txt" } };
+    const firstAssistant = { role: "assistant", content: [{ type: "text", text: "Reading it." }, toolCall], stopReason: "toolUse" };
+    const toolResult = { role: "toolResult", toolCallId: "call_1", toolName: "read", content: [{ type: "text", text: "file body" }], isError: false };
+    const user = { role: "user", content: [{ type: "text", text: "summarize a.txt" }] };
+    const stdout = [
+      JSON.stringify({ type: "session", id: "s1" }),
+      JSON.stringify({ type: "agent_start" }),
+      JSON.stringify({ type: "turn_start" }),
+      JSON.stringify({ type: "message_start", message: user }),
+      JSON.stringify({ type: "message_end", message: user }),
+      assistantStart,
+      update({ type: "text_start", contentIndex: 0 }),
+      update({ type: "text_delta", contentIndex: 0, delta: "Reading it." }),
+      update({ type: "text_end", contentIndex: 0, content: "Reading it." }),
+      JSON.stringify({ type: "message_end", message: firstAssistant }),
+      JSON.stringify({ type: "message_start", message: toolResult }),
+      JSON.stringify({ type: "message_end", message: toolResult }),
+      JSON.stringify({ type: "turn_end", message: firstAssistant, toolResults: [toolResult] }),
+      JSON.stringify({ type: "turn_start" }),
+      assistantStart,
+      update({ type: "text_start", contentIndex: 0 }),
+      update({ type: "text_delta", contentIndex: 0, delta: "The file says" }),
+      // Killed mid-sentence.
+    ].join("\n");
+
+    const { blocks } = formatDedicatedRunOutput(stdout, "", 143, true, 300);
+
+    expect(blocks).toEqual([
+      { kind: "user", text: "summarize a.txt" },
+      { kind: "assistant", text: "Reading it." },
+      { kind: "toolCall", name: "read", args: '{"path":"a.txt"}' },
+      { kind: "toolResult", name: "read", isError: false, text: "file body" },
+      { kind: "assistant", text: "The file says" },
+    ]);
+  });
+
+  it("still falls back to turn_end when the turn's message_end events are missing", () => {
+    const assistant = { role: "assistant", content: [{ type: "text", text: "from turn_end" }], stopReason: "toolUse" };
+    const toolResult = { role: "toolResult", toolName: "ls", content: [{ type: "text", text: "a b" }], isError: false };
+    const stdout = [
+      JSON.stringify({ type: "turn_start" }),
+      JSON.stringify({ type: "turn_end", message: assistant, toolResults: [toolResult] }),
+    ].join("\n");
+
+    const { blocks } = formatDedicatedRunOutput(stdout, "", 143, true, 300);
+
+    expect(blocks).toEqual([
+      { kind: "assistant", text: "from turn_end" },
+      { kind: "toolResult", name: "ls", isError: false, text: "a b" },
+    ]);
+  });
+
+  it("does not mutate the parsed message_start message while applying deltas", () => {
+    const stdout = [assistantStart, update({ type: "text_delta", contentIndex: 0, delta: "hi" })];
+    const startEvent = JSON.parse(stdout[0]) as { message: { content: unknown[] } };
+    const open = applyAssistantMessageEvent(
+      { ...startEvent.message, content: [...startEvent.message.content] },
+      { type: "text_delta", contentIndex: 0, delta: "hi" },
+      new Map()
+    );
+    expect(open["content"]).toEqual([{ type: "text", text: "hi" }]);
+    expect(startEvent.message.content).toEqual([]);
+  });
+
+  it("fills a skipped content index instead of leaving a hole the renderer would trip on", () => {
+    const stdout = [assistantStart, update({ type: "text_delta", contentIndex: 2, delta: "late block" })].join("\n");
+    const { blocks } = formatDedicatedRunOutput(stdout, "", 143, true, 300);
+    expect(blocks).toEqual([{ kind: "assistant", text: "late block" }]);
   });
 });
 
