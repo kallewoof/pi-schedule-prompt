@@ -57,7 +57,17 @@ export function createCronTool(
       const details: CronToolDetails = {
         action,
         jobs: [],
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       };
+
+      function recordChange(job: CronJob) {
+        details.jobId = job.id;
+        details.jobName = job.name;
+        // A persisted nextRun can predate this edit. Report the time computed by
+        // the scheduler that owns the timer (including cron's minute rounding).
+        const next = job.enabled && action !== "remove" ? scheduler.getNextRun(job.id) : null;
+        details.jobs = [{ ...job, nextRun: next?.toISOString() }];
+      }
 
       try {
         switch (action) {
@@ -172,9 +182,7 @@ export function createCronTool(
 
             storage.addJob(job);
             scheduler.addJob(job);
-            details.jobs = [job];
-            details.jobId = job.id;
-            details.jobName = job.name;
+            recordChange(job);
 
             return {
               content: [
@@ -200,8 +208,7 @@ export function createCronTool(
             const removed = storage.removeJob(params.jobId);
             if (removed) {
               scheduler.removeJob(params.jobId);
-              details.jobId = params.jobId;
-              details.jobName = job.name;
+              recordChange(job);
 
               return {
                 content: [
@@ -228,13 +235,11 @@ export function createCronTool(
             }
 
             const enabled = action === "enable";
-            storage.updateJob(params.jobId, { enabled });
+            if (!storage.updateJob(params.jobId, { enabled })) throw new Error(`Job not found: ${params.jobId}`);
             const updated = { ...job, enabled };
             scheduler.updateJob(params.jobId, updated);
 
-            details.jobs = [updated];
-            details.jobId = params.jobId;
-            details.jobName = job.name;
+            recordChange(updated);
 
             return {
               content: [
@@ -266,17 +271,17 @@ export function createCronTool(
             }
 
             for (const job of disabledJobs) {
-              storage.removeJob(job.id);
-              scheduler.removeJob(job.id);
+              if (storage.removeJob(job.id)) {
+                scheduler.removeJob(job.id);
+                details.jobs.push(job);
+              }
             }
-
-            details.jobs = disabledJobs;
 
             return {
               content: [
                 {
                   type: "text",
-                  text: `✓ Removed ${disabledJobs.length} disabled job(s):\n${disabledJobs.map((j) => `  - ${j.name} (${j.id})`).join("\n")}`,
+                  text: `✓ Removed ${details.jobs.length} disabled job(s):\n${details.jobs.map((j) => `  - ${j.name} (${j.id})`).join("\n")}`,
                 },
               ],
               details,
@@ -365,13 +370,11 @@ export function createCronTool(
               }
             }
 
-            storage.updateJob(params.jobId, updates);
+            if (!storage.updateJob(params.jobId, updates)) throw new Error(`Job not found: ${params.jobId}`);
             const updated = { ...job, ...updates };
             scheduler.updateJob(params.jobId, updated);
 
-            details.jobs = [updated];
-            details.jobId = params.jobId;
-            details.jobName = updated.name;
+            recordChange(updated);
 
             return {
               content: [

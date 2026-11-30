@@ -149,6 +149,8 @@ export interface CronStore {
  */
 export interface CronToolDetails {
   action: string;
+  /** Local time zone in which the scheduler interprets wall-clock schedules. */
+  timeZone?: string;
   jobs: CronJob[];
   error?: string;
   jobId?: string;

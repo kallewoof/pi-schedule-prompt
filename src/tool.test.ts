@@ -12,10 +12,12 @@ function makeStorage(jobs: CronJob[] = []) {
     addJob: vi.fn((job: CronJob) => {
       jobMap.set(job.id, job);
     }),
-    removeJob: vi.fn(),
+    removeJob: vi.fn((id: string) => jobMap.delete(id)),
     updateJob: vi.fn((id: string, updates: Partial<CronJob>) => {
       const existing = jobMap.get(id);
-      if (existing) jobMap.set(id, { ...existing, ...updates });
+      if (!existing) return false;
+      jobMap.set(id, { ...existing, ...updates });
+      return true;
     }),
     hasJobWithName: vi.fn(() => false),
     getPiDir: () => "/tmp/test",
@@ -30,7 +32,7 @@ function makeScheduler() {
     addJob: vi.fn(),
     removeJob: vi.fn(),
     updateJob: vi.fn(),
-    getNextRun: vi.fn(() => null),
+    getNextRun: vi.fn((_id: string): Date | null => null),
   };
 }
 
@@ -620,5 +622,24 @@ describe("command jobs (system crontab)", () => {
     const result: any = await exec(storage, makeScheduler(), { action: "update", jobId: "job-1", command: true });
     expect(result.details.error).toContain("minute resolution");
     expect(storage.updateJob).not.toHaveBeenCalled();
+  });
+});
+
+describe("schedule change results", () => {
+  it("reports the newly computed run and stored prompt after a partial update", async () => {
+    const job = makeIntervalJob({ nextRun: "2025-01-01T00:00:00Z", targetContext: "+123" });
+    const scheduler = makeScheduler();
+    const next = new Date("2027-01-01T00:00:00Z");
+    scheduler.getNextRun.mockReturnValue(next);
+    const result = await exec(makeStorage([job]), scheduler, { action: "update", jobId: job.id, schedule: "1h" });
+    expect(result.details.jobs).toEqual([{ ...job, intervalMs: 3600000, schedule: "1h", nextRun: next.toISOString() }]);
+  });
+
+  it("returns the removed job with its owning chat and no next run", async () => {
+    const job = makeIntervalJob({ targetContext: "groupKey", nextRun: "2027-01-01T00:00:00Z" });
+    const storage = makeStorage([job]);
+    const result = await exec(storage, makeScheduler(), { action: "remove", jobId: job.id });
+    expect(storage.getJob(job.id)).toBeUndefined();
+    expect(result.details.jobs).toEqual([{ ...job, nextRun: undefined }]);
   });
 });
