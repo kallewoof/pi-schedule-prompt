@@ -18,8 +18,8 @@
  *   3. Gate the fire (once-job date/year check, gated-interval period check).
  *   4. `bash -c <prompt>` with the job's identity in PI_SCHEDULE_* env vars.
  *   5. Record the run in run history, update lastRun/lastStatus/runCount.
- *   6. If the job has a notify hook, pipe a CommandRunNotification (JSON) to it.
- *   7. Once-jobs are removed on success; guaranteed jobs retry every 10 min.
+ *   6. Deliver output to the job hook and route failure events to the configured hook.
+ *   7. Once-jobs are removed on success; guaranteed failures retry every 10 min, up to 6 attempts by default.
  *
  * Node runs this file directly with type stripping (Node >= 23.6), which is why
  * its relative imports carry the `.ts` extension and why the modules it imports
@@ -31,6 +31,7 @@ import { pathToFileURL } from "node:url";
 import { CronStorage } from "./storage.ts";
 import { execSubprocess, type ExecFn } from "./exec.ts";
 import {
+  CRON_MAX_ATTEMPTS,
   CRON_RETRY_DELAY_MS,
   defaultCrontab,
   formatCommandRunOutput,
@@ -61,13 +62,15 @@ export type CronRunOutcome =
   | "success"
   | "error";
 
-export type NotifyFn = (command: string, payload: CommandRunNotification) => Promise<void>;
+type NotifyOutcome = number | "timeout" | "spawn-error" | NodeJS.Signals;
+export type NotifyFn = (command: string, payload: CommandRunNotification) => Promise<NotifyOutcome>;
 
 export interface CronRunDeps {
   exec?: ExecFn;
   crontab?: CrontabIO;
   invocation?: RunnerInvocation;
   notify?: NotifyFn;
+  failureCommand?: string;
   now?: () => Date;
   sleep?: (ms: number) => Promise<void>;
   isPidAlive?: (pid: number) => boolean;
@@ -95,34 +98,35 @@ function defaultIsPidAlive(pid: number): boolean {
 
 /** Pipe the notification to the hook via `bash -c`, JSON on stdin. Never throws. */
 export const runNotifyHook: NotifyFn = (command, payload) =>
-  new Promise<void>((resolve) => {
-    let done = false;
-    const finish = () => {
-      if (!done) {
-        done = true;
-        resolve();
-      }
-    };
+  new Promise<NotifyOutcome>((resolve) => {
     try {
       const child = spawn("bash", ["-c", command], { stdio: ["pipe", "inherit", "inherit"] });
-      const timer = setTimeout(() => child.kill("SIGKILL"), NOTIFY_TIMEOUT_MS);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, NOTIFY_TIMEOUT_MS);
       child.once("error", (err) => {
+        clearTimeout(timer);
         console.error(`[cron-run] notify hook failed to start: ${err.message}`);
-        clearTimeout(timer);
-        finish();
+        resolve("spawn-error");
       });
-      child.once("close", (code) => {
+      child.once("close", (code, signal) => {
         clearTimeout(timer);
-        if (code !== 0) console.error(`[cron-run] notify hook exited ${code}`);
-        finish();
+        resolve(timedOut ? "timeout" : code ?? signal ?? "spawn-error");
       });
-      child.stdin?.on("error", () => {});
-      child.stdin?.end(JSON.stringify(payload));
+      child.stdin.on("error", () => {});
+      child.stdin.end(JSON.stringify(payload));
     } catch (err) {
       console.error(`[cron-run] notify hook threw: ${(err as Error).message}`);
-      finish();
+      resolve("spawn-error");
     }
   });
+
+function configuredMaxAttempts(raw: string | undefined): number {
+  const value = Number(raw);
+  return raw && /^\d+$/.test(raw) && Number.isSafeInteger(value) && value > 0 ? value : CRON_MAX_ATTEMPTS;
+}
 
 function capTail(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -138,6 +142,8 @@ export async function runCronJob(
   const exec = deps.exec ?? execSubprocess;
   const crontab = deps.crontab ?? defaultCrontab();
   const notify = deps.notify ?? runNotifyHook;
+  const failureCommand = deps.failureCommand ?? process.env.PI_SCHEDULE_FAILURE_COMMAND;
+  const guaranteedCap = configuredMaxAttempts(process.env.PI_SCHEDULE_MAX_ATTEMPTS);
   const now = deps.now ?? (() => new Date());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
@@ -155,6 +161,19 @@ export async function runCronJob(
       log(`crontab re-sync failed: ${(err as Error).message}`);
     }
   };
+
+  async function report(job: CronJob, payload: CommandRunNotification) {
+    if (job.notifyCommand) {
+      const outcome = await notify(job.notifyCommand, payload);
+      if (outcome === 0) return;
+      log(`job "${job.name}" notify hook failed: ${outcome}`);
+      payload = { ...payload, event: "notify-failed" };
+    }
+    if (payload.event && failureCommand) {
+      const outcome = await notify(failureCommand, payload);
+      if (outcome !== 0) log(`job "${job.name}" failure hook failed: ${outcome}`);
+    }
+  }
 
   let job = storage.getJob(jobId);
   // `--now` (an explicit retry) runs a disabled job too, like runJobNow always has.
@@ -174,15 +193,32 @@ export async function runCronJob(
     if (due === "not-due") return "not-due";
     if (due === "late" && !job.guaranteed) {
       log(`once-job "${job.name}" (${jobId}) fired too late (${job.schedule}) — marking missed`);
-      storage.updateJob(jobId, { enabled: false, lastStatus: "error", lastRun: now().toISOString() });
+      const timestamp = now().toISOString();
+      storage.updateJob(jobId, { enabled: false, lastStatus: "error", lastRun: timestamp });
       resync();
+      await report(job, {
+        event: "missed",
+        context: job.targetContext,
+        jobId,
+        jobName: job.name,
+        cwd: storage.getCwd(),
+        schedule: job.schedule,
+        status: "error",
+        exitCode: null,
+        killed: false,
+        stdout: "",
+        stderr: "",
+        startTime: timestamp,
+        endTime: timestamp,
+      });
       return "missed";
     }
   }
 
-  for (;;) {
-    const result = await runOnce(job);
-    if (result.status === "success" || !job.guaranteed) return result.status;
+  const maxAttempts = job.guaranteed ? guaranteedCap : 1;
+  for (let attempt = 1; ; attempt++) {
+    const status = await runOnce(job, attempt);
+    if (status === "success" || attempt === maxAttempts) return status;
 
     // Guaranteed and failed: hold the job (live runnerPid keeps cron fires from
     // starting a parallel run) and try again in 10 minutes, re-reading the job so
@@ -197,7 +233,7 @@ export async function runCronJob(
     job = fresh;
   }
 
-  async function runOnce(job: CronJob): Promise<{ status: "success" | "error" }> {
+  async function runOnce(job: CronJob, attempt: number): Promise<"success" | "error"> {
     const startTime = now().toISOString();
     storage.updateJob(job.id, { lastStatus: "running", runnerPid: process.pid, runStartedAt: startTime });
 
@@ -230,29 +266,43 @@ export async function runCronJob(
       status,
     });
 
-    const willRetry = status === "error" && !!job.guaranteed;
-    if (job.type === "once" && !willRetry) {
+    const willRetry = status === "error" && attempt < maxAttempts;
+    const gaveUp = status === "error" && !!job.guaranteed && !willRetry;
+    if (job.type === "once" && !willRetry && !gaveUp) {
       storage.removeJob(job.id);
       resync();
     } else {
       const after = storage.getJob(job.id) ?? job;
+      const disableOnce = job.type === "once" && gaveUp;
       storage.updateJob(job.id, {
+        ...(disableOnce ? { enabled: false } : {}),
         lastRun: startTime,
         lastStatus: status,
         runCount: (after.runCount ?? 0) + 1,
-        nextRun: nextCronFire({ ...after, lastRun: startTime }, now())?.toISOString(),
+        nextRun: disableOnce ? undefined : nextCronFire({ ...after, lastRun: startTime }, now())?.toISOString(),
         // Keep holding the job while a guaranteed retry is pending.
         runnerPid: willRetry ? process.pid : undefined,
         runStartedAt: undefined,
       });
+      if (disableOnce) resync();
     }
 
-    // Silent success stays silent: housekeeping jobs that print nothing
-    // shouldn't ping anyone. Run history still has the record.
+    // A recovery is worth reporting even if this attempt produced no output.
     const stdout = result.stdout.replace(/\s+$/, "");
     const stderr = result.stderr.replace(/\s+$/, "");
-    if (job.notifyCommand && (status === "error" || stdout || stderr)) {
-      await notify(job.notifyCommand, {
+    let event: CommandRunNotification["event"];
+    if (gaveUp) event = "gave-up";
+    else if (status === "error" && attempt === 1) event = "failed";
+    else if (status === "success" && attempt > 1) event = "recovered";
+
+    if (event || (status === "success" && job.notifyCommand && (stdout || stderr))) {
+      await report(job, {
+        event,
+        attempt,
+        maxAttempts,
+        willRetry,
+        cwd: storage.getCwd(),
+        retryInMs: willRetry ? CRON_RETRY_DELAY_MS : undefined,
         context: job.targetContext,
         jobId: job.id,
         jobName: job.name,
@@ -265,7 +315,7 @@ export async function runCronJob(
         endTime,
       });
     }
-    return { status };
+    return status;
   }
 }
 

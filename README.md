@@ -79,12 +79,39 @@ A large fraction of scheduled prompts don't need the agent at all — plain remi
 - **Output:** if the job was created from an RPC context (e.g. a Signal chat via pi-signal-messenger), non-empty output and failures go back to that chat through the `$PI_SCHEDULE_NOTIFY_COMMAND` hook captured at creation (JSON on stdin). Every run is stored in run history for `/schedule-prompt replay <jobId>`. The runner's own log is `.pi/schedule-prompts-cron.log`.
 - **Environment:** the command runs in the workspace directory, with the PATH pi had when the entry was installed, plus `PI_SCHEDULE_JOB_ID`, `PI_SCHEDULE_JOB_NAME` and `PI_SCHEDULE_TARGET_CONTEXT`.
 - **Timeout:** 2 hours.
-- **Exit code:** non-zero → job marked `error`; `guaranteed=true` retries every 10 minutes until it succeeds.
+- **Exit code:** non-zero → job marked `error`; `guaranteed=true` retries every 10 minutes for up to six total attempts per fire.
 - **Mutually exclusive** with `dedicatedContext: true` — pick one isolation mode.
 - The recursive-scheduling block still applies on the caller side, but command jobs cannot themselves call any tools, so they cannot re-schedule.
 - **Requires** `crontab` and Node ≥ 23.6 (the runner is TypeScript executed directly).
 
 Prefer command mode whenever the task can be expressed as a one-liner; reserve the default (agent mode) for prompts that actually need the agent to reason, plan, or call tools.
+
+#### Command failure notifications
+
+To enable fallback Signal alerts for all your workspaces:
+
+1. Run `crontab -e` as the same user who owns the scheduled jobs. This opens that user's actual crontab in an editor.
+2. Paste the following line at the top, above the first `# >>> pi-schedule-prompt` block. Use the plain `NAME="value"` syntax shown here, without a shell `export` prefix.
+
+   ```cron
+   PI_SCHEDULE_FAILURE_COMMAND="/path/to/node /path/to/pi-signal-messenger/scheduled-notify.js --env /path/to/deployment/.env --to RECIPIENT --failure-hook"
+   ```
+
+3. Replace the three example paths with absolute paths on your machine. The `--env` path points to the Signal deployment's existing `.env` file. Replace `RECIPIENT` with the fallback chat's phone number (including the country code) or base64url group ID.
+4. Save and close the editor. Run `crontab -l` to verify that the line appears above the managed job entries. Cron supplies it to subsequent scheduled runs.
+
+The runner pipes JSON to the hook through `bash -c`. A job's saved `notifyCommand` takes precedence over the global fallback. Each attempt still has a run-history record. Intermediate retry failures stay silent.
+
+| Event | When | Destination |
+| --- | --- | --- |
+| Success (no event) | First attempt succeeds with output | Job hook, if configured. Signal forwards stdout. |
+| `failed` | First failure | Job hook or fallback, with retry delay if another attempt is pending. |
+| `gave-up` | Guaranteed job exhausts its cap | Job hook or fallback. At a cap of one, this is the only event. |
+| `recovered` | A retry succeeds | Job hook or fallback. Only the job hook posts stdout. |
+| `missed` | Cron fires too late for a non-guaranteed once-job | Job hook or fallback, with the original schedule. |
+| `notify-failed` | The job hook fails or times out | Fallback only. A failure here is recorded in the cron log. |
+
+The default is six attempts per fire (one run plus five retries). To change it, add a separate line such as `PI_SCHEDULE_MAX_ATTEMPTS=2` beside the failure-hook line in `crontab -e`. Invalid values use the default. A recurring job gets a fresh allowance on its next fire. A guaranteed once-job that exhausts its allowance is disabled and removed from the crontab. Each retry executes the entire command, including any side effects that already succeeded.
 
 ### Reasoning prefill (priming a job)
 
@@ -107,7 +134,7 @@ Keep it short and directional ("check X first", "the answer belongs in Y"). It p
 
 ### Context-aware routing (multi-context RPC mode)
 
-When pi runs in `--mode rpc` with named context sessions (used by bridges like [pi-signal-messenger](https://github.com/kallewoof/pi-signal-messenger) where each Signal thread or group is a separate context), `schedule_prompt` automatically captures `ctx.context` at job-creation time and stores it on the job as `targetContext`.
+When pi runs in `--mode rpc` with named context sessions (used by bridges like `pi-signal-messenger` where each Signal thread or group is a separate context), `schedule_prompt` automatically captures `ctx.context` at job-creation time and stores it on the job as `targetContext`.
 
 When the job fires, the scheduler delivers the prompt back into that same context session via `pi.sendUserMessageToContext` / `pi.sendMessageToContext` instead of the default session. This keeps each conversation's scheduled prompts (and their replies) isolated to the thread that requested them.
 

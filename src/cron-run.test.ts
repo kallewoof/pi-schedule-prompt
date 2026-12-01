@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { runCronJob, type CronRunDeps } from "./cron-run.js";
+import { runCronJob, type NotifyFn, type CronRunDeps } from "./cron-run.js";
 import { memoryCrontab, renderCronBlock, type RunnerInvocation } from "./cron.js";
 import { CronStorage } from "./storage.js";
 import type { CronJob } from "./types.js";
@@ -13,10 +13,13 @@ let dir: string;
 let storage: CronStorage;
 
 beforeEach(() => {
+  vi.stubEnv("PI_SCHEDULE_FAILURE_COMMAND", "");
+  vi.stubEnv("PI_SCHEDULE_MAX_ATTEMPTS", "");
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "cron-run-test-"));
   storage = new CronStorage(dir);
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -40,7 +43,7 @@ function job(overrides: Partial<CronJob> = {}): CronJob {
 function deps(overrides: Partial<CronRunDeps> = {}) {
   const crontab = memoryCrontab();
   const exec = vi.fn(async () => ({ stdout: "water the fish\n", stderr: "", code: 0, killed: false }));
-  const notify = vi.fn(async () => {});
+  const notify = vi.fn<NotifyFn>(async () => 0);
   const sleep = vi.fn(async () => {});
   return {
     crontab,
@@ -94,7 +97,7 @@ describe("runCronJob", () => {
     const d = deps();
     d.exec.mockResolvedValue({ stdout: "", stderr: "", code: 3, killed: false });
     expect(await runCronJob(dir, "j1", {}, d.all)).toBe("error");
-    expect(d.notify).toHaveBeenCalledWith("deliver-it", expect.objectContaining({ status: "error", exitCode: 3 }));
+    expect(d.notify).toHaveBeenCalledWith("deliver-it", expect.objectContaining({ status: "error", exitCode: 3, event: "failed", attempt: 1, maxAttempts: 1, willRetry: false }));
   });
 
   it("removes a finished once-job and its crontab entry", async () => {
@@ -144,10 +147,11 @@ describe("runCronJob", () => {
 
   it("marks a non-guaranteed once-job missed when its entry fires a year late", async () => {
     const at = new Date(2025, 5, 7, 14, 3, 0);
-    storage.addJob(job({ type: "once", schedule: at.toISOString() }));
-    const d = deps({ now: () => new Date(2026, 5, 7, 14, 3, 0) });
+    storage.addJob(job({ type: "once", schedule: at.toISOString(), notifyCommand: undefined }));
+    const d = deps({ failureCommand: "fallback", now: () => new Date(2026, 5, 7, 14, 3, 0) });
     expect(await runCronJob(dir, "j1", {}, d.all)).toBe("missed");
     expect(d.exec).not.toHaveBeenCalled();
+    expect(d.notify.mock.calls).toEqual([["fallback", expect.objectContaining({ event: "missed", schedule: at.toISOString(), cwd: dir })]]);
     expect(storage.getJob("j1")).toMatchObject({ enabled: false, lastStatus: "error" });
   });
 
@@ -169,6 +173,89 @@ describe("runCronJob", () => {
     expect(held).toEqual([process.pid, process.pid]);
     expect(storage.getJob("j1")).toMatchObject({ lastStatus: "success", runCount: 3 });
     expect(storage.getJob("j1")!.runnerPid).toBeUndefined();
+  });
+
+  const failed = { stdout: "", stderr: "boom", code: 1, killed: false };
+
+  it.each([undefined, "deliver-it"])("reports only the first and final failure with job hook %s", async (notifyCommand) => {
+    storage.addJob(job({ guaranteed: true, notifyCommand }));
+    vi.stubEnv("PI_SCHEDULE_FAILURE_COMMAND", "fallback");
+    const d = deps();
+    d.exec.mockResolvedValue(failed);
+    expect(await runCronJob(dir, "j1", {}, d.all)).toBe("error");
+    expect(d.notify.mock.calls).toEqual([
+      [notifyCommand ?? "fallback", expect.objectContaining({
+        event: "failed", attempt: 1, maxAttempts: 6, willRetry: true, retryInMs: 600_000, cwd: dir,
+      })],
+      [notifyCommand ?? "fallback", expect.objectContaining({
+        event: "gave-up", attempt: 6, maxAttempts: 6, willRetry: false, cwd: dir,
+      })],
+    ]);
+    expect(storage.getJob("j1")).toMatchObject({ enabled: true, runCount: 6, lastStatus: "error" });
+    expect(storage.getJob("j1")?.runnerPid).toBeUndefined();
+    expect(d.sleep).toHaveBeenCalledTimes(5);
+  });
+
+  it.each([undefined, "deliver-it"])("reports recovery on the second attempt with job hook %s", async (notifyCommand) => {
+    storage.addJob(job({ guaranteed: true, notifyCommand }));
+    const d = deps({ failureCommand: "fallback" });
+    d.exec.mockResolvedValueOnce(failed);
+    expect(await runCronJob(dir, "j1", {}, d.all)).toBe("success");
+    expect(d.notify.mock.calls).toEqual([
+      [notifyCommand ?? "fallback", expect.objectContaining({ event: "failed" })],
+      [notifyCommand ?? "fallback", expect.objectContaining({
+        event: "recovered", attempt: 2, status: "success", stdout: "water the fish",
+      })],
+    ]);
+  });
+
+  it("disables an exhausted once-job and removes its crontab entry", async () => {
+    vi.stubEnv("PI_SCHEDULE_MAX_ATTEMPTS", "2");
+    storage.addJob(job({ guaranteed: true, type: "once", schedule: new Date().toISOString() }));
+    const d = deps();
+    d.crontab.write(renderCronBlock(dir, storage.getAllJobs(), INV).block);
+    expect(d.crontab.text).toContain("'j1'");
+    d.exec.mockResolvedValue(failed);
+    expect(await runCronJob(dir, "j1", { force: true }, d.all)).toBe("error");
+    expect(storage.getJob("j1")).toMatchObject({ enabled: false, lastStatus: "error", runCount: 2 });
+    expect(storage.getJob("j1")?.nextRun).toBeUndefined();
+    expect(storage.getJob("j1")?.runnerPid).toBeUndefined();
+    expect(d.crontab.text).not.toContain("'j1'");
+  });
+
+  it.each(["0", "-2", "2.5", "3x", "Infinity", "1e2"])("defaults to six attempts for %s with no hooks", async (value) => {
+    vi.stubEnv("PI_SCHEDULE_MAX_ATTEMPTS", value);
+    storage.addJob(job({ guaranteed: true, notifyCommand: undefined }));
+    const d = deps();
+    d.exec.mockResolvedValue(failed);
+    await runCronJob(dir, "j1", {}, d.all);
+    expect(d.exec).toHaveBeenCalledTimes(6);
+    expect(d.notify).not.toHaveBeenCalled();
+  });
+
+  it("sends only gave-up for a guaranteed fire capped at one attempt", async () => {
+    vi.stubEnv("PI_SCHEDULE_MAX_ATTEMPTS", "1");
+    storage.addJob(job({ guaranteed: true }));
+    const d = deps();
+    d.exec.mockResolvedValue(failed);
+    await runCronJob(dir, "j1", {}, d.all);
+    expect(d.notify.mock.calls).toEqual([
+      ["deliver-it", expect.objectContaining({ event: "gave-up", attempt: 1, willRetry: false })],
+    ]);
+  });
+
+  it("forwards the original result once if the job hook fails, logging a fallback failure", async () => {
+    storage.addJob(job());
+    const log = vi.fn();
+    const d = deps({ failureCommand: "fallback", log });
+    d.notify.mockResolvedValueOnce(1).mockResolvedValueOnce("timeout");
+    expect(await runCronJob(dir, "j1", {}, d.all)).toBe("success");
+    const original = d.notify.mock.calls[0][1];
+    expect(d.notify.mock.calls).toEqual([
+      ["deliver-it", original],
+      ["fallback", { ...original, event: "notify-failed" }],
+    ]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("failure hook failed: timeout"));
   });
 
   it("stops retrying once the job is disabled", async () => {

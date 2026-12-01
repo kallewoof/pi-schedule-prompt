@@ -26,6 +26,7 @@ export const NOTIFY_COMMAND_ENV = "PI_SCHEDULE_NOTIFY_COMMAND";
 
 /** Guaranteed command jobs retry this long after a failed run (same as in-pi jobs). */
 export const CRON_RETRY_DELAY_MS = 10 * 60 * 1000;
+export const CRON_MAX_ATTEMPTS = 6;
 
 /**
  * A once-job whose entry fires later than this is a stale match (its minute came
@@ -490,6 +491,13 @@ export function formatCommandRunOutput(
  * decides how to surface it; pi-signal-messenger posts it to `context`.
  */
 export interface CommandRunNotification {
+  event?: "failed" | "gave-up" | "recovered" | "missed" | "notify-failed";
+  attempt?: number;
+  maxAttempts?: number;
+  willRetry?: boolean;
+  retryInMs?: number;
+  cwd?: string;
+  schedule?: string;
   /** RPC context the job was created from (Signal DM phone / group id). */
   context?: string;
   jobId: string;
