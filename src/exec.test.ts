@@ -139,6 +139,65 @@ describe("execSubprocess", () => {
     15000
   );
 
+  it("names the signal when something else killed the child", async () => {
+    const result = await execSubprocess("bash", ["-c", "kill -9 $$"]);
+    expect(result).toMatchObject({ killed: false, code: 0, signal: "SIGKILL" });
+  });
+
+  it("leaves signal unset for a normal exit and for our own kill", async () => {
+    expect(await execSubprocess("bash", ["-c", "exit 0"])).not.toHaveProperty("signal");
+    const timedOut = await execSubprocess("bash", ["-c", "exec sleep 30"], { timeout: 100 });
+    expect(timedOut.killed).toBe(true);
+    expect(timedOut).not.toHaveProperty("signal");
+  });
+
+  describe("killGroup", () => {
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    it("stops the programs the child started, not just the child", async () => {
+      const result = await execSubprocess("bash", ["-c", "sleep 30 & echo $!; wait; echo done"], {
+        timeout: 200,
+        killGroup: true,
+      });
+      expect(result.killed).toBe(true);
+      const pid = Number(result.stdout.trim());
+      expect(pid).toBeGreaterThan(0);
+      await vi.waitFor(() => expect(alive(pid)).toBe(false));
+    });
+
+    it("SIGKILLs a survivor that ignores SIGTERM", async () => {
+      // bash dies on SIGTERM at once; the grandchild does not. The escalation has
+      // to outlive the direct child.
+      const script = `"${node}" -e "process.on('SIGTERM',()=>{});console.log(process.pid);setInterval(()=>{},1000)"; echo done`;
+      const result = await execSubprocess("bash", ["-c", script], { timeout: 1000, killGroup: true });
+      expect(result.killed).toBe(true);
+      const pid = Number(result.stdout.trim());
+      expect(pid).toBeGreaterThan(0);
+      await vi.waitFor(() => expect(alive(pid)).toBe(false));
+    }, 15000);
+
+    it("leaves a background process alone when the command finishes normally", async () => {
+      const result = await execSubprocess("bash", ["-c", "sleep 30 >/dev/null 2>&1 & echo $!"], { killGroup: true });
+      expect(result).toMatchObject({ code: 0, killed: false });
+      const pid = Number(result.stdout.trim());
+      expect(alive(pid)).toBe(true);
+      process.kill(pid);
+    });
+
+    it("removes its signal handlers when done", async () => {
+      const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+      await execSubprocess("bash", ["-c", "true"], { killGroup: true });
+      expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
+    });
+  });
+
   it("defaults maxBuffer to the shared cap", () => {
     expect(DEFAULT_MAX_OUTPUT_CHARS).toBe(256 * 1024 * 1024);
   });

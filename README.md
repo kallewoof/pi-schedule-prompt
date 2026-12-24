@@ -78,7 +78,8 @@ A large fraction of scheduled prompts don't need the agent at all — plain remi
 - **Minute resolution:** a cron expression's seconds field must be a single value (`0 30 9 * * *`), intervals must be whole minutes, and one-time jobs are rounded up to the minute. Anything cron can't run is rejected when the job is created.
 - **Output:** if the job was created from an RPC context (e.g. a Signal chat via pi-signal-messenger), non-empty output and failures go back to that chat through the `$PI_SCHEDULE_NOTIFY_COMMAND` hook captured at creation (JSON on stdin). Every run is stored in run history for `/schedule-prompt replay <jobId>`. The runner's own log is `.pi/schedule-prompts-cron.log`.
 - **Environment:** the command runs in the workspace directory, with the PATH pi had when the entry was installed, plus `PI_SCHEDULE_JOB_ID`, `PI_SCHEDULE_JOB_NAME` and `PI_SCHEDULE_TARGET_CONTEXT`.
-- **Timeout:** 2 hours.
+- **Timeout:** 2 hours. The command and everything it started are stopped (SIGTERM, then SIGKILL after 5 seconds), except processes that moved to their own session or process group.
+- **Killed commands:** a command killed by a signal from outside counts as failed (exit code 128 + signal number).
 - **Exit code:** non-zero → job marked `error`; `guaranteed=true` retries every 10 minutes for up to six total attempts per fire.
 - **Mutually exclusive** with `dedicatedContext: true` — pick one isolation mode.
 - The recursive-scheduling block still applies on the caller side, but command jobs cannot themselves call any tools, so they cannot re-schedule.

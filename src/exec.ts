@@ -28,11 +28,32 @@ import { spawn, type ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import type { ExecOptions, ExecResult } from "@mariozechner/pi-coding-agent";
 
+export interface SubprocessOptions extends ExecOptions {
+  /**
+   * Run the child in its own process group, and make a kill (timeout, abort,
+   * maxBuffer) reach the whole group instead of only the direct child: SIGTERM,
+   * then SIGKILL for whatever is left after the grace period. The result is held
+   * back until the group is gone. Descendants that start their own session or
+   * group are out of reach. Because the group no longer gets a terminal's Ctrl-C,
+   * SIGINT/SIGTERM sent to this process while the child runs are passed on.
+   */
+  killGroup?: boolean;
+}
+
+export interface SubprocessResult extends ExecResult {
+  /**
+   * Set when a signal we did not send terminated the direct child. `code` is 0
+   * then (see the contract below), so callers judging success by exit code alone
+   * must check this too.
+   */
+  signal?: NodeJS.Signals;
+}
+
 /**
- * Structurally identical to `ExtensionAPI["exec"]`, so `pi.exec` remains a
- * drop-in stand-in (which is what the scheduler test suite injects).
+ * Compatible with `ExtensionAPI["exec"]`, so `pi.exec` remains a drop-in
+ * stand-in (which is what the scheduler test suite injects).
  */
-export type ExecFn = (command: string, args: string[], options?: ExecOptions) => Promise<ExecResult>;
+export type ExecFn = (command: string, args: string[], options?: SubprocessOptions) => Promise<SubprocessResult>;
 
 /**
  * Default ceiling for captured stdout/stderr, in UTF-16 code units. Mirrors
@@ -51,6 +72,31 @@ const EXIT_STDIO_GRACE_MS = 100;
 
 /** How long a SIGTERM'd child gets before we escalate to SIGKILL. */
 const SIGKILL_ESCALATION_MS = 5000;
+
+/** How often to check whether a killed process group is gone. */
+const GROUP_POLL_MS = 50;
+
+/** Signal a process group. False if nothing in it is left. Never throws. */
+function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(-pgid, signal);
+    return true;
+  } catch (error) {
+    // EPERM: members exist but belong to someone else (e.g. a sudo child).
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Wait for a SIGTERM'd group to disappear; SIGKILL what remains at `deadline`. */
+async function waitForGroupExit(pgid: number, deadline: number): Promise<void> {
+  while (signalGroup(pgid, 0)) {
+    if (Date.now() >= deadline) {
+      signalGroup(pgid, "SIGKILL");
+      return;
+    }
+    await new Promise((r) => setTimeout(r, GROUP_POLL_MS));
+  }
+}
 
 /**
  * Wait for a child to terminate without hanging on stdio handles held open by a
@@ -167,7 +213,8 @@ function waitForChildProcess(child: ChildProcess): Promise<number | null> {
  *   `{ killed: true, code: 0 }`; a spawn failure as `{ code: 1 }`.
  * - `code` is `exitCode ?? 0`, so a signal-terminated child reports 0 — which is
  *   why the scheduler additionally requires an `agent_end` event before calling
- *   a dedicated run successful.
+ *   a dedicated run successful. `signal` tells the two apart when the signal
+ *   came from outside.
  * - `killed` is true only when *we* initiated the kill (timeout, abort, or
  *   maxBuffer overflow). Not `proc.killed`.
  * - `truncated` is true when either stream hit `maxBuffer`; the head is kept so
@@ -175,7 +222,7 @@ function waitForChildProcess(child: ChildProcess): Promise<number | null> {
  * - stdin is `"ignore"`: `pi -p` must not inherit a tty.
  */
 export const execSubprocess: ExecFn = (command, args, options) => {
-  return new Promise<ExecResult>((resolve) => {
+  return new Promise<SubprocessResult>((resolve) => {
     let stdout = "";
     let stderr = "";
     let killed = false;
@@ -183,6 +230,8 @@ export const execSubprocess: ExecFn = (command, args, options) => {
     let timeoutId: NodeJS.Timeout | undefined;
     let killEscalationId: NodeJS.Timeout | undefined;
     let settled = false;
+    let killedAt = 0;
+    const killGroup = options?.killGroup ?? false;
 
     const maxBuffer = options?.maxBuffer ?? DEFAULT_MAX_OUTPUT_CHARS;
 
@@ -191,6 +240,7 @@ export const execSubprocess: ExecFn = (command, args, options) => {
       proc = spawn(command, args, {
         cwd: options?.cwd,
         shell: false,
+        detached: killGroup, // own process group, with pgid === proc.pid
         stdio: ["ignore", "pipe", "pipe"],
       });
     } catch (error) {
@@ -200,10 +250,16 @@ export const execSubprocess: ExecFn = (command, args, options) => {
       return;
     }
 
+    const sendSignal = (sig: NodeJS.Signals) => {
+      if (killGroup && proc.pid !== undefined) signalGroup(proc.pid, sig);
+      else proc.kill(sig);
+    };
+
     const killProcess = () => {
       if (killed) return;
       killed = true;
-      proc.kill("SIGTERM");
+      killedAt = Date.now();
+      sendSignal("SIGTERM");
       // D2: pi-mono escalates on `!proc.killed`, but Node sets `killed` as soon
       // as a signal is *successfully sent*, not when the child dies — so its
       // SIGKILL never fires and a child that ignores SIGTERM never settles,
@@ -211,12 +267,27 @@ export const execSubprocess: ExecFn = (command, args, options) => {
       // termination instead.
       killEscalationId = setTimeout(() => {
         if (proc.exitCode === null && proc.signalCode === null) {
-          proc.kill("SIGKILL");
+          sendSignal("SIGKILL");
         }
       }, SIGKILL_ESCALATION_MS);
       // Don't hold the event loop open just to maybe escalate.
       killEscalationId.unref?.();
     };
+
+    // Pass our own termination on to the group, then die of the same signal.
+    const forwardSignal = (sig: NodeJS.Signals) => {
+      sendSignal(sig);
+      removeForwarders();
+      process.kill(process.pid, sig);
+    };
+    const removeForwarders = () => {
+      process.removeListener("SIGINT", forwardSignal);
+      process.removeListener("SIGTERM", forwardSignal);
+    };
+    if (killGroup) {
+      process.on("SIGINT", forwardSignal);
+      process.on("SIGTERM", forwardSignal);
+    }
 
     const signal = options?.signal;
     if (signal) {
@@ -259,17 +330,25 @@ export const execSubprocess: ExecFn = (command, args, options) => {
       stderr = appendBounded(stderr, chunk);
     });
 
-    const settle = (code: number) => {
+    const settle = (code: number, exitSignal?: NodeJS.Signals) => {
       if (settled) return;
       settled = true;
+      removeForwarders();
       if (timeoutId) clearTimeout(timeoutId);
       if (killEscalationId) clearTimeout(killEscalationId);
       signal?.removeEventListener("abort", killProcess);
-      resolve({ stdout, stderr, code, killed, truncated });
+      resolve({ stdout, stderr, code, killed, truncated, ...(exitSignal ? { signal: exitSignal } : {}) });
     };
 
     waitForChildProcess(proc)
-      .then((code) => settle(code ?? 0))
+      .then(async (code) => {
+        // The direct child is gone, but on a kill the rest of its group may still
+        // be cleaning up, or ignoring SIGTERM.
+        if (killed && killGroup && proc.pid !== undefined) {
+          await waitForGroupExit(proc.pid, killedAt + SIGKILL_ESCALATION_MS);
+        }
+        settle(code ?? 0, killed ? undefined : (proc.signalCode ?? undefined));
+      })
       .catch((error: unknown) => {
         // Spawn error (ENOENT, EACCES, ...). D3: pi-mono discards the reason and
         // resolves with empty streams, leaving the scheduler to record a

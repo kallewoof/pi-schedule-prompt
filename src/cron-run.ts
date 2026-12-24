@@ -27,6 +27,7 @@
  */
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import { pathToFileURL } from "node:url";
 import { CronStorage } from "./storage.ts";
 import { execSubprocess, type ExecFn } from "./exec.ts";
@@ -247,7 +248,14 @@ export async function runCronJob(
       cwd: storage.getCwd(),
       timeout: COMMAND_TIMEOUT_MS,
       maxBuffer: MAX_CAPTURE_CHARS,
+      killGroup: true,
     });
+    // Killed from outside (OOM killer, `kill`, ...): exec reports code 0 for that,
+    // which must not pass for success. Use the shell's 128+n and say what happened.
+    if (result.signal) {
+      result.code = 128 + os.constants.signals[result.signal];
+      result.stderr = `${result.stderr.replace(/\s+$/, "")}\n[command was killed by ${result.signal}]`.trimStart();
+    }
     const durationS = Math.round((Date.now() - startMs) / 1000);
     const status: "success" | "error" = result.code === 0 && !result.killed ? "success" : "error";
     const output = formatCommandRunOutput(result.stdout, result.stderr, result.code, result.killed, durationS);

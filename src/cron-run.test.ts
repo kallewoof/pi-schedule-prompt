@@ -100,6 +100,39 @@ describe("runCronJob", () => {
     expect(d.notify).toHaveBeenCalledWith("deliver-it", expect.objectContaining({ status: "error", exitCode: 3, event: "failed", attempt: 1, maxAttempts: 1, willRetry: false }));
   });
 
+  it("treats a command killed from outside as a failure and names the signal", async () => {
+    storage.addJob(job({ prompt: "echo partial; kill -9 $$" }));
+    const d = deps({ exec: undefined }); // the real exec
+    expect(await runCronJob(dir, "j1", {}, d.all)).toBe("error");
+    expect(storage.getJob("j1")).toMatchObject({ lastStatus: "error" });
+    expect(storage.getRunHistory()[0].output).toContain("[exit=137 killed=false");
+    expect(d.notify).toHaveBeenCalledWith(
+      "deliver-it",
+      expect.objectContaining({
+        event: "failed",
+        exitCode: 137,
+        stdout: "partial",
+        stderr: "[command was killed by SIGKILL]",
+      })
+    );
+  });
+
+  it("retries a guaranteed once-job that was killed from outside instead of dropping it", async () => {
+    storage.addJob(job({ type: "once", schedule: new Date().toISOString(), guaranteed: true }));
+    const d = deps();
+    d.exec.mockResolvedValueOnce({ stdout: "", stderr: "", code: 0, killed: false, signal: "SIGTERM" } as any);
+    expect(await runCronJob(dir, "j1", {}, d.all)).toBe("success");
+    expect(d.exec).toHaveBeenCalledTimes(2);
+    expect(d.notify).toHaveBeenCalledWith("deliver-it", expect.objectContaining({ event: "failed", willRetry: true }));
+  });
+
+  it("asks for the whole process group to be stopped on a timeout", async () => {
+    storage.addJob(job());
+    const d = deps();
+    await runCronJob(dir, "j1", {}, d.all);
+    expect(d.exec).toHaveBeenCalledWith("bash", expect.anything(), expect.objectContaining({ killGroup: true }));
+  });
+
   it("removes a finished once-job and its crontab entry", async () => {
     const at = new Date(Date.now() + 60_000);
     storage.addJob(job({ type: "once", schedule: at.toISOString() }));
