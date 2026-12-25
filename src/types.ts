@@ -192,7 +192,7 @@ export const CronToolParams = Type.Object({
   ),
   jobType: Type.Optional(
     StringEnum(["cron", "once", "interval"], {
-      description: "Job type: 'cron' (recurring, default), 'once' (single ISO timestamp or relative time like +10s), 'interval' (repeating, e.g. 5m)",
+      description: "Job type: 'cron' (recurring, default; a fixed date repeats every year), 'once' (single ISO timestamp or relative time like +10s), 'interval' (repeating, e.g. 5m)",
     })
   ),
   jobDescription: Type.Optional(

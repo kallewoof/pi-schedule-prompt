@@ -643,3 +643,29 @@ describe("schedule change results", () => {
     expect(result.details.jobs).toEqual([{ ...job, nextRun: undefined }]);
   });
 });
+
+describe("cron schedules with a fixed date", () => {
+  const text = async (params: any, jobs: CronJob[] = []) =>
+    ((await exec(makeStorage(jobs), makeScheduler(), params)).content[0] as { text: string }).text;
+  const add = (schedule: string, jobType?: string) => text({ action: "add", schedule, prompt: "call", jobType });
+
+  it.each(["0 0 9 21 12 *", "0 45 9 21 DEC ?"])("says that %s repeats every year", async (schedule) => {
+    expect(await add(schedule)).toContain("EVERY YEAR");
+  });
+
+  it.each(["0 0 20 * * 2", "0 0 9 1 * *", "0 0 9 1 1,7 *", "0 0 9 * 12 *"])("says nothing for %s", async (schedule) => {
+    expect(await add(schedule)).not.toContain("EVERY YEAR");
+  });
+
+  it("says nothing for a one-time job", async () => {
+    expect(await add("2099-12-21T09:00:00+09:00", "once")).not.toContain("EVERY YEAR");
+  });
+
+  it("says it when an update sets such a schedule, and not once the job is one-time", async () => {
+    const job = makeIntervalJob({ type: "cron", schedule: "0 0 9 * * *", intervalMs: undefined });
+    expect(await text({ action: "update", jobId: job.id, schedule: "0 0 9 21 12 *" }, [job])).toContain("EVERY YEAR");
+    const yearly = { ...job, schedule: "0 0 9 21 12 *" };
+    const once = { action: "update", jobId: job.id, jobType: "once", schedule: "2099-12-21T09:00:00+09:00" };
+    expect(await text(once, [yearly])).not.toContain("EVERY YEAR");
+  });
+});

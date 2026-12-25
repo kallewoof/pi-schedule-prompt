@@ -33,6 +33,19 @@ function whereItRuns(job: CronJob, placement: Placement): string {
 const ALREADY_GONE = "\nThe NAS did not have its message any more.";
 
 /**
+ * Cron has no year, so a date in it ("0 0 9 21 12 *") comes back every year. Agents
+ * write that for one-time reminders, so say it where they see it.
+ */
+function yearlyNote(job: Pick<CronJob, "type" | "schedule">): string {
+  if (job.type !== "cron") return "";
+  const [, , , day, month, weekday] = job.schedule.trim().split(/\s+/);
+  const repeatsYearly = /^\d+$/.test(day ?? "") && /^(\d+|[a-z]{3})$/i.test(month ?? "") && /^[*?]$/.test(weekday ?? "");
+  return repeatsYearly
+    ? "\n⚠ This repeats EVERY YEAR on that date. Unless the user asked for that, change it now: action='update' with jobType='once' and an ISO timestamp as schedule."
+    : "";
+}
+
+/**
  * Create the schedule_prompt tool definition
  */
 export function createCronTool(
@@ -43,7 +56,7 @@ export function createCronTool(
     name: "schedule_prompt",
     label: "Schedule Prompt",
     description:
-      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. command jobs are installed in the system crontab (they run even when pi is down; minute resolution) and their non-empty output is delivered to the chat they were created from. A command that is exactly `echo` with a literal text may be placed on the NAS instead, where it is sent even while this machine is off; the result says where a job went, and a refusal by the NAS is an error to pass on, not something to work around. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools. For an agent job whose approach matters, set prefill to the opening of the reasoning the model should continue from when it fires.",
+      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). For something on one particular date use 'once' with an ISO timestamp: a cron date repeats every year. Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. command jobs are installed in the system crontab (they run even when pi is down; minute resolution) and their non-empty output is delivered to the chat they were created from. A command that is exactly `echo` with a literal text may be placed on the NAS instead, where it is sent even while this machine is off; the result says where a job went, and a refusal by the NAS is an error to pass on, not something to work around. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools. For an agent job whose approach matters, set prefill to the opening of the reasoning the model should continue from when it fires.",
     parameters: CronToolParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -217,7 +230,7 @@ export function createCronTool(
               content: [
                 {
                   type: "text",
-                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}${job.prefill ? `\nReasoning prefill: ${job.prefill}` : ""}${whereItRuns(job, placement)}`,
+                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}${job.prefill ? `\nReasoning prefill: ${job.prefill}` : ""}${whereItRuns(job, placement)}${yearlyNote(job)}`,
                 },
               ],
               details,
@@ -415,7 +428,7 @@ export function createCronTool(
               content: [
                 {
                   type: "text",
-                  text: `✓ Updated cron job "${updated.name}" (${params.jobId})${whereItRuns(updated, placement)}${placement.alreadyGone ? ALREADY_GONE : ""}`,
+                  text: `✓ Updated cron job "${updated.name}" (${params.jobId})${whereItRuns(updated, placement)}${placement.alreadyGone ? ALREADY_GONE : ""}${yearlyNote(updated)}`,
                 },
               ],
               details,
