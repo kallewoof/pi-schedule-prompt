@@ -276,6 +276,66 @@ function isSubprocessSlotBusy(): boolean {
   return inFlightDedicated.size > 0;
 }
 
+/** How every scheduled prompt sent into a session starts. */
+const SCHEDULED_PROMPT_PREFIX =
+  `This is an automated scheduled prompt. Interpret and execute the following directly — ` +
+  `phrases like "remind me" mean perform the action now, not schedule another reminder:\n\n`;
+
+/**
+ * Runs sent to another context session, by job id.
+ *
+ * The sending instance never sees the agent events of such a run: they go to the
+ * target session's extension instance. Without this, a guaranteed job stayed at
+ * `lastStatus: "sent"` for ever, so the next start() took a run that had long
+ * succeeded for an unconfirmed one and repeated it.
+ *
+ * Module-scope because every context session has its own instance (index.ts), and
+ * because creating the target session starts a new scheduler that retires the
+ * sender while the run is still going.
+ */
+interface ContextRun {
+  jobId: string;
+  context: string;
+  prompt: string;
+  startTime: string;
+  sender: CronScheduler;
+  /** Transcript from the scheduled prompt on. Empty until the target session has run it. */
+  messages: unknown[];
+}
+const contextRuns = new Map<string, ContextRun>();
+
+function hasUserMessage(messages: readonly unknown[], text: string): boolean {
+  return (messages as Array<{ role?: unknown; content?: unknown }>).some(({ role, content }) => {
+    if (role !== "user") return false;
+    if (typeof content === "string") return content.includes(text);
+    return (
+      Array.isArray(content) &&
+      content.some((block: { type?: unknown; text?: unknown }) => block.type === "text" && String(block.text).includes(text))
+    );
+  });
+}
+
+/** An agent loop ended in the context session `context` (agent_end, any instance). */
+export function noteContextAgentEnd(context: string | undefined, messages: readonly unknown[]): void {
+  for (const run of contextRuns.values()) {
+    if (run.context !== context) continue;
+    // Once the prompt has been seen, later loops of the same run (a retry, a
+    // continuation) belong to it too, and the last one decides the outcome.
+    if (run.messages.length > 0 || hasUserMessage(messages, SCHEDULED_PROMPT_PREFIX + run.prompt)) {
+      run.messages.push(...messages);
+    }
+  }
+}
+
+/** The context session `context` went idle (agent_settled, any instance). */
+export function noteContextSettled(context: string | undefined): void {
+  for (const run of [...contextRuns.values()]) {
+    if (run.context !== context || run.messages.length === 0) continue;
+    contextRuns.delete(run.jobId);
+    (activeScheduler ?? run.sender).finishContextRun(run);
+  }
+}
+
 /** Snapshot of the global subprocess queue for `/schedule-prompt ps`. */
 export function getQueuedSubprocessJobIds(): ReadonlyArray<string> {
   return subprocessQueue.map((e) => e.jobId);
@@ -292,6 +352,7 @@ export function __resetSubprocessStateForTests(): void {
   inFlightDedicated.clear();
   pendingDedicatedRetriesGlobal.clear();
   subprocessQueue.length = 0;
+  contextRuns.clear();
   activeScheduler = null;
 }
 
@@ -356,6 +417,16 @@ export class CronScheduler {
    * racing through the gate before the first one registers its in-flight state.
    */
   private sending = false;
+  /**
+   * The job behind `sending` when it went to another context session. The next turn
+   * in our own session is then not the scheduled one, and must not confirm it.
+   */
+  private contextSendJobId: string | null = null;
+  /**
+   * False when the host has no context sessions to route to (anything but RPC
+   * mode). It cannot be detected from `pi`, see foreignContext().
+   */
+  hasContextSessions = true;
   /** True while any agent turn is in progress (set by notifyAgentStart, cleared by notifyAgentEnd). */
   private agentRunning = false;
   /**
@@ -494,6 +565,12 @@ export class CronScheduler {
       // The natural cron tick (or its own pendingDedicatedRetriesGlobal hook)
       // will handle re-firing once that subprocess finishes.
       if ((job.dedicatedContext || job.standalone) && inFlightDedicated.has(job.id)) {
+        if (job.type !== "once") this.scheduleJob(job);
+        continue;
+      }
+      // Sent to another context session of this process and still running there
+      // (creating that session may be what got us started): not missed.
+      if (contextRuns.has(job.id)) {
         if (job.type !== "once") this.scheduleJob(job);
         continue;
       }
@@ -649,6 +726,7 @@ export class CronScheduler {
     if (this.subprocessWatchdog !== null) return;
     const t = setInterval(() => {
       this.sweepStaleSubprocesses();
+      this.sweepStaleContextRuns();
       // Also poke the subprocess queue: an entry parked because the busy gate
       // read "sending" is otherwise only released by a subprocess completion or
       // the next start(), so a gate that stuck (cross-context send, missed
@@ -732,6 +810,7 @@ export class CronScheduler {
     // notifyJobStatus).
     this.pendingNotifications = [];
     this.sending = false;
+    this.contextSendJobId = null;
     this.agentRunning = false;
     this.currentTurnIsScheduled = true;
     if (this.sendingWatchdog !== null) {
@@ -757,6 +836,7 @@ export class CronScheduler {
       inFlightDedicated.clear();
       pendingDedicatedRetriesGlobal.clear();
       subprocessQueue.length = 0;
+      contextRuns.clear();
     }
     if (activeScheduler === this) {
       activeScheduler = null;
@@ -939,7 +1019,7 @@ export class CronScheduler {
     // stale messages.
     this.lastTurnMessages = [];
     // If we sent a message and it hasn't been confirmed yet, this turn belongs to us.
-    this.currentTurnIsScheduled = this.sending;
+    this.currentTurnIsScheduled = this.sending && this.contextSendJobId === null;
     // The turn has started — no longer need the watchdog to rescue a stuck send.
     if (this.sendingWatchdog !== null) {
       clearTimeout(this.sendingWatchdog);
@@ -1008,6 +1088,7 @@ export class CronScheduler {
 
     // Clear the in-flight flag and any outstanding watchdog.
     this.sending = false;
+    this.contextSendJobId = null;
     if (this.sendingWatchdog !== null) {
       clearTimeout(this.sendingWatchdog);
       this.sendingWatchdog = null;
@@ -1078,6 +1159,43 @@ export class CronScheduler {
     this.emitChange({ type: "error", jobId, error: "Model error (retrying in 10m)" });
     this.scheduleRetryTimer(jobId);
     this.advanceAfterTurn();
+  }
+
+  /** Record the outcome of a run in another context session. See `contextRuns`. */
+  finishContextRun(run: ContextRun): void {
+    const job = this.storage.getJob(run.jobId);
+    if (job) {
+      const failed = this.agentEndHasError(run.messages);
+      this.captureRunRecord(job, run.messages, failed ? "error" : "success", run.startTime);
+      if (job.enabled && job.guaranteed) {
+        if (failed) this.failContextRun(job, "Model error (retrying in 10m)");
+        else this.confirmJobSuccess(job);
+      }
+    }
+    if (this.contextSendJobId === run.jobId) {
+      this.contextSendJobId = null;
+      this.sending = false;
+      this.advanceAfterTurn();
+    }
+  }
+
+  private failContextRun(job: CronJob, error: string): void {
+    this.storage.updateJob(job.id, { lastStatus: "error" });
+    this.emitChange({ type: "error", jobId: job.id, error });
+    this.scheduleRetryTimer(job.id);
+  }
+
+  /**
+   * Give up on runs in other context sessions that never reported back, e.g.
+   * because the session could not be created or was cleared meanwhile.
+   */
+  private sweepStaleContextRuns(): void {
+    for (const run of [...contextRuns.values()]) {
+      if (Date.now() - new Date(run.startTime).getTime() < DEDICATED_JOB_TIMEOUT_MS) continue;
+      contextRuns.delete(run.jobId);
+      const job = this.storage.getJob(run.jobId);
+      if (job?.enabled && job.guaranteed) this.failContextRun(job, "No response received (retrying in 10m)");
+    }
   }
 
   /**
@@ -1546,6 +1664,7 @@ export class CronScheduler {
 
     const stuckRetryJobId = this.retrying ? this.retryingJobId : null;
     this.sending = false;
+    this.contextSendJobId = null;
     this.agentRunning = false;
     this.retrying = false;
     this.retryingJobId = null;
@@ -1717,21 +1836,10 @@ export class CronScheduler {
         display: true,
         details: { jobId: job.id, jobName: job.name, prompt: job.prompt },
       };
-      const wrappedPrompt = `This is an automated scheduled prompt. Interpret and execute the following directly — phrases like "remind me" mean perform the action now, not schedule another reminder:\n\n${job.prompt}`;
+      const wrappedPrompt = SCHEDULED_PROMPT_PREFIX + job.prompt;
 
       const piAny = this.pi as any;
-      // When the job's target is this very session there is nothing to route, so
-      // prefer the local send. The *ToContext wrappers are always present on the
-      // ExtensionAPI and return void, but the underlying handlers are only bound
-      // in some modes — so `typeof === "function"` passes even when the call is a
-      // silent no-op, and the whole scheduled turn disappears with no error. That
-      // is what stopped daily prompts firing (`[extensions]
-      // sendUserMessageToContext(…) dropped: not bound by this mode`).
-      const useContext =
-        job.targetContext &&
-        !this.targetIsOwnSession(job) &&
-        typeof piAny.sendMessageToContext === "function" &&
-        typeof piAny.sendUserMessageToContext === "function";
+      const targetContext = this.foreignContext(job);
 
       // deliverAs "followUp" is a safety net for the residual race the gate can't
       // fully close: pi's own prompt() re-checks isStreaming between our
@@ -1743,9 +1851,20 @@ export class CronScheduler {
       // pi is idle (the normal case) deliverAs is ignored and this starts a fresh turn.
       const sendOptions = sendOptionsFor(job);
 
-      if (useContext) {
-        piAny.sendMessageToContext(job.targetContext, displayMessage);
-        piAny.sendUserMessageToContext(job.targetContext, wrappedPrompt, sendOptions);
+      if (targetContext !== undefined) {
+        // Registered first: the target session may be created, run and settle
+        // without this instance hearing about it.
+        contextRuns.set(job.id, {
+          jobId: job.id,
+          context: targetContext,
+          prompt: job.prompt,
+          startTime: new Date().toISOString(),
+          sender: this,
+          messages: [],
+        });
+        this.contextSendJobId = job.id;
+        piAny.sendMessageToContext(targetContext, displayMessage);
+        piAny.sendUserMessageToContext(targetContext, wrappedPrompt, sendOptions);
       } else {
         this.pi.sendMessage(displayMessage);
         this.pi.sendUserMessage(wrappedPrompt, sendOptions);
@@ -1755,12 +1874,17 @@ export class CronScheduler {
       sendCompleted = true;
       this.lastSendAt = Date.now();
 
-      // Track which job's message is now at the tail of context.
-      this.contextTailJobId = job.id;
-      this.currentTurnJobId = job.id;
-      this.currentTurnStartTime = new Date().toISOString();
+      if (targetContext === undefined) {
+        // Track which job's message is now at the tail of context.
+        this.contextTailJobId = job.id;
+        this.currentTurnJobId = job.id;
+        this.currentTurnStartTime = new Date().toISOString();
+      }
 
-      if (job.guaranteed) {
+      if (job.guaranteed && targetContext !== undefined) {
+        // Confirmed by the target session's own events, see finishContextRun().
+        this.storage.updateJob(job.id, { lastStatus: "sent" });
+      } else if (job.guaranteed) {
         // Defer the success/lastRun update until agent_end confirms the model processed
         // the prompt. For once-jobs this also prevents premature removal from storage.
         this.storage.updateJob(job.id, { lastStatus: "sent" });
@@ -1799,6 +1923,10 @@ export class CronScheduler {
         this.emitChange({ type: "fire", job });
       }
     } catch (error) {
+      if (!sendCompleted) {
+        contextRuns.delete(job.id);
+        this.contextSendJobId = null;
+      }
       // L3: a stale ctx means assertActive() threw before the send reached the
       // session — the job did not run, so don't bump lastRun/lastStatus and don't
       // arm a guaranteed retry on this dead instance. The live session's start()
@@ -1934,6 +2062,13 @@ export class CronScheduler {
       return;
     }
 
+    // Everything below replays or sends in our own session, which is merely the one
+    // that started last. A job for another context has to go there again.
+    if (this.foreignContext(current) !== undefined) {
+      void this.executeJobIfLeader(current);
+      return;
+    }
+
     this.retrying = true;
     this.retryingJobId = jobId;
     this.currentTurnJobId = jobId;
@@ -1971,7 +2106,7 @@ export class CronScheduler {
           details: { jobId: current.id, jobName: current.name, prompt: current.prompt },
         });
         this.pi.sendUserMessage(
-          `This is an automated scheduled prompt. Interpret and execute the following directly — phrases like "remind me" mean perform the action now, not schedule another reminder:\n\n${current.prompt}`,
+          SCHEDULED_PROMPT_PREFIX + current.prompt,
           // Same options as the original send, prefill included: a retried run
           // deserves the approach the job was configured with. The retryLastTurn
           // branch above cannot be primed — it replays the existing turn rather
@@ -2080,6 +2215,25 @@ export class CronScheduler {
     }
 
     this.deliverNotification(job, customType, text, details);
+  }
+
+  /**
+   * The context session a job's prompt has to be routed to, or undefined when it
+   * runs in our own session.
+   *
+   * When the job's target is this very session there is nothing to route, so
+   * prefer the local send. The *ToContext wrappers are always present on the
+   * ExtensionAPI and return void, but the underlying handlers are only bound in
+   * some modes — so `typeof === "function"` passes even when the call is a silent
+   * no-op, and the whole scheduled turn disappears with no error. That is what
+   * stopped daily prompts firing (`[extensions] sendUserMessageToContext(…)
+   * dropped: not bound by this mode`).
+   */
+  private foreignContext(job: CronJob): string | undefined {
+    if (!job.targetContext || !this.hasContextSessions || this.targetIsOwnSession(job)) return undefined;
+    const pi = this.pi as unknown as Record<string, unknown>;
+    const canRoute = typeof pi.sendMessageToContext === "function" && typeof pi.sendUserMessageToContext === "function";
+    return canRoute ? job.targetContext : undefined;
   }
 
   /**
@@ -2212,9 +2366,7 @@ export class CronScheduler {
     this.storage.updateJob(job.id, { lastStatus: "running", runnerPid: process.pid, runStartedAt: startTime });
     this.emitChange({ type: "fire", job });
 
-    const wrappedPrompt =
-      `This is an automated scheduled prompt. Interpret and execute the following directly — ` +
-      `phrases like "remind me" mean perform the action now, not schedule another reminder:\n\n${job.prompt}`;
+    const wrappedPrompt = SCHEDULED_PROMPT_PREFIX + job.prompt;
 
     let status: "success" | "error" = "success";
     let output = "";

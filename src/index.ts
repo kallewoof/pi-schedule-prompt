@@ -17,7 +17,7 @@ import type { Component } from "@mariozechner/pi-tui";
 import { Key } from "@mariozechner/pi-tui";
 import { Container, Markdown, Text } from "@mariozechner/pi-tui";
 import { CronStorage } from "./storage.js";
-import { CronScheduler, getDedicatedActivity, promoteSessionToResumable } from "./scheduler.js";
+import { CronScheduler, getDedicatedActivity, promoteSessionToResumable, noteContextAgentEnd, noteContextSettled } from "./scheduler.js";
 import { createCronTool } from "./tool.js";
 import { CronWidget } from "./ui/cron-widget.js";
 import { formatLocalDateTime, formatRelativeHint, formatSchedule, sortJobsByNextRun } from "./utils.js";
@@ -884,6 +884,7 @@ export default async function (pi: ExtensionAPI) {
     storageForVisibility = storage;
     widgetVisible = storage.getWidgetVisible();
     scheduler = new CronScheduler(storage, pi);
+    scheduler.hasContextSessions = ctx.mode === undefined || ctx.mode === "rpc";
     widget = new CronWidget(storage, scheduler, pi, () => widgetVisible);
 
     // Load and start all enabled jobs
@@ -931,7 +932,10 @@ export default async function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on("agent_end", async (event) => {
+  // The note* calls report on behalf of this session, whichever instance sent the
+  // prompt: ours may be retired, or may never have heard of the job.
+  pi.on("agent_end", async (event, ctx) => {
+    noteContextAgentEnd(ctx.context, event.messages);
     if (scheduler) {
       scheduler.notifyAgentEnd(event.messages);
     }
@@ -942,7 +946,8 @@ export default async function (pi: ExtensionAPI) {
   // active. On runtimes that emit it, this is what advances the scheduler (confirm the
   // job, clear the busy gate, drain the next deferred send). Older runtimes never emit
   // it and drive everything from agent_end instead (see CronScheduler.notifyAgentEnd).
-  pi.on("agent_settled", async (_event) => {
+  pi.on("agent_settled", async (_event, ctx) => {
+    noteContextSettled(ctx.context);
     if (scheduler) {
       scheduler.notifyAgentSettled();
     }

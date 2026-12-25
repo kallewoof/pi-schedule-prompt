@@ -16,6 +16,8 @@ import {
   renderBlocksToText,
   capBlocks,
   finalAssistantText,
+  noteContextAgentEnd,
+  noteContextSettled,
   __resetSubprocessStateForTests,
 } from "./scheduler.js";
 import type { CronJob, RunRecord } from "./types.js";
@@ -5063,5 +5065,157 @@ describe("command jobs run from the system crontab, not from pi", () => {
     expect(spawnRunner).not.toHaveBeenCalledWith("/tmp/test-cwd", "p");
     expect(storage._store.get("p")).toMatchObject({ enabled: false, lastStatus: "error" });
     (scheduler as any).stop({ reason: "quit" });
+  });
+});
+
+// ─── runs in another context session ─────────────────────────────────────────
+//
+// In RPC mode every chat is a session with its own extension instance, and only
+// the scheduler of the one that started last is live. A job for another chat is
+// routed there, so its agent events reach a different instance than the sender.
+describe("a guaranteed job for another context session", () => {
+  const CONTEXT = "+owner";
+  const daily = () =>
+    makeJob({
+      id: "daily",
+      type: "cron",
+      schedule: "0 30 9 * * *",
+      guaranteed: true,
+      targetContext: CONTEXT,
+      lastRun: new Date(Date.now() - 1000).toISOString(),
+      lastStatus: "success",
+    });
+  const contextPi = (name: string) => ({
+    ...makeMockPi(),
+    getSessionName: () => name,
+    isIdle: () => true,
+    sendMessageToContext: vi.fn(),
+    sendUserMessageToContext: vi.fn(),
+  });
+  /** What the target session's agent_end carries for the prompt that was sent. */
+  const transcript = (pi: ReturnType<typeof contextPi>, stopReason = "stop") => [
+    { role: "user", content: [{ type: "text", text: pi.sendUserMessageToContext.mock.calls.at(-1)![1] }] },
+    { role: "assistant", content: [{ type: "text", text: "done" }], stopReason },
+  ];
+
+  it("is confirmed by the target session, and not repeated after a restart", async () => {
+    const storage = makeMockStorage([daily()]);
+    const pi = contextPi("group.family");
+    const scheduler = makeScheduler(storage, pi as any);
+    await executeJob(scheduler, storage.getJob("daily")!);
+    expect(storage.getJob("daily")!.lastStatus).toBe("sent");
+
+    noteContextAgentEnd(CONTEXT, transcript(pi));
+    noteContextSettled(CONTEXT);
+    expect(storage.getJob("daily")).toMatchObject({ lastStatus: "success", runCount: 1 });
+    expect(storage._runHistory).toMatchObject([{ jobId: "daily", status: "success", output: expect.stringContaining("done") }]);
+
+    // Restart: a new process, in which the family group's session starts.
+    scheduler.stop();
+    __resetSubprocessStateForTests();
+    const restarted = contextPi("group.family");
+    makeScheduler(storage, restarted as any).start();
+    await vi.advanceTimersByTimeAsync(2 * RETRY_MS);
+    expect(restarted.sendUserMessage).not.toHaveBeenCalled();
+    expect(restarted.sendUserMessageToContext).not.toHaveBeenCalled();
+  });
+
+  it("goes to its own context again when it is retried", async () => {
+    const storage = makeMockStorage([{ ...daily(), lastStatus: "sent" }]);
+    const pi = contextPi("group.family");
+    makeScheduler(storage, pi as any).start();
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+
+    expect(pi.sendUserMessageToContext).toHaveBeenCalledTimes(1);
+    expect(pi.sendUserMessageToContext.mock.calls[0][0]).toBe(CONTEXT);
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+    expect(pi.sendMessage).not.toHaveBeenCalled();
+    expect(pi.retryLastTurn).not.toHaveBeenCalled();
+  });
+
+  it("is retried there after a model error, also when it was the last job sent", async () => {
+    const storage = makeMockStorage([daily()]);
+    const pi = contextPi("group.family");
+    const scheduler = makeScheduler(storage, pi as any);
+    scheduler.start();
+    await executeJob(scheduler, storage.getJob("daily")!);
+    noteContextAgentEnd(CONTEXT, transcript(pi, "error"));
+    noteContextSettled(CONTEXT);
+    expect(storage.getJob("daily")!.lastStatus).toBe("error");
+
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    expect(pi.sendUserMessageToContext).toHaveBeenCalledTimes(2);
+    expect(pi.retryLastTurn).not.toHaveBeenCalled();
+    expect(pi.sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it("is judged by the last loop when pi itself retried the model", async () => {
+    const storage = makeMockStorage([daily()]);
+    const pi = contextPi("group.family");
+    await executeJob(makeScheduler(storage, pi as any), storage.getJob("daily")!);
+    noteContextAgentEnd(CONTEXT, transcript(pi, "error"));
+    noteContextAgentEnd(CONTEXT, [{ role: "assistant", content: [], stopReason: "stop" }]);
+    noteContextSettled(CONTEXT);
+    expect(storage.getJob("daily")!.lastStatus).toBe("success");
+  });
+
+  it("is not sent twice when the run itself starts the target session", async () => {
+    const storage = makeMockStorage([daily()]);
+    const sender = contextPi("group.family");
+    const scheduler = makeScheduler(storage, sender as any);
+    scheduler.start();
+    await executeJob(scheduler, storage.getJob("daily")!);
+
+    // The owner's session comes up and its scheduler takes over mid-run.
+    const owner = contextPi(CONTEXT);
+    makeScheduler(storage, owner as any).start();
+    await vi.advanceTimersByTimeAsync(2 * RETRY_MS);
+    expect(owner.sendUserMessage).not.toHaveBeenCalled();
+
+    noteContextAgentEnd(CONTEXT, transcript(sender));
+    noteContextSettled(CONTEXT);
+    expect(storage.getJob("daily")!.lastStatus).toBe("success");
+  });
+
+  it("is not confirmed by turns in other sessions, or by other turns in its own", async () => {
+    const storage = makeMockStorage([daily()]);
+    const pi = contextPi("group.family");
+    const scheduler = makeScheduler(storage, pi as any);
+    await executeJob(scheduler, storage.getJob("daily")!);
+    const chatter = [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: [], stopReason: "stop" },
+    ];
+    // A message in the sender's session, then one in the target's.
+    scheduler.notifyAgentStart();
+    scheduler.notifyAgentEnd(chatter);
+    scheduler.notifyAgentSettled();
+    noteContextAgentEnd("group.family", chatter);
+    noteContextSettled("group.family");
+    noteContextAgentEnd(CONTEXT, chatter);
+    noteContextSettled(CONTEXT);
+    expect(storage.getJob("daily")!.lastStatus).toBe("sent");
+  });
+
+  it("is retried when the target session never reports back", async () => {
+    const storage = makeMockStorage([daily()]);
+    const pi = contextPi("group.family");
+    const scheduler = makeScheduler(storage, pi as any);
+    scheduler.start();
+    await executeJob(scheduler, storage.getJob("daily")!);
+    await vi.advanceTimersByTimeAsync(119 * 60_000);
+    expect(pi.sendUserMessageToContext).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(3 * 60_000 + RETRY_MS);
+    expect(pi.sendUserMessageToContext).toHaveBeenCalledTimes(2);
+  });
+
+  it("runs in our own session where there are no context sessions to route to", async () => {
+    const storage = makeMockStorage([daily()]);
+    const pi = contextPi("terminal");
+    const scheduler = makeScheduler(storage, pi as any);
+    scheduler.hasContextSessions = false;
+    await executeJob(scheduler, storage.getJob("daily")!);
+    expect(pi.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(pi.sendUserMessageToContext).not.toHaveBeenCalled();
   });
 });
