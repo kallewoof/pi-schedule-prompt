@@ -5,6 +5,7 @@ import type { CronToolParamsType, CronToolDetails, CronJob, CronJobType } from "
 import { CronToolParams } from "./types.js";
 import type { CronStorage } from "./storage.js";
 import { CronScheduler } from "./scheduler.js";
+import { isSentByNas, placeJob, type Placement } from "./nas.js";
 import { NOTIFY_COMMAND_ENV, nextCronFire, toCrontabSchedule } from "./cron.js";
 
 /**
@@ -20,6 +21,17 @@ function assertCrontabCompatible(job: Pick<CronJob, "type" | "schedule" | "inter
 }
 import { formatLocalDateTime, formatISOLocal, formatRelativeHint, formatSchedule, sortJobsByNextRun } from "./utils.js";
 
+/** Tells the agent where a command job went. Empty for other jobs. */
+function whereItRuns(job: CronJob, placement: Placement): string {
+  if (!job.command || !job.enabled) return "";
+  if (job.nasId) return `\nRuns from: the NAS (scheduled message ${job.nasId}); it is sent even while this machine is off`;
+  const first = nextCronFire(job);
+  const why = placement.reason ? `. Not on the NAS: ${placement.reason}` : "";
+  return `\nRuns from: system crontab on this machine${first ? ` (first run ${formatLocalDateTime(first)})` : ""}${why}`;
+}
+
+const ALREADY_GONE = "\nThe NAS did not have its message any more.";
+
 /**
  * Create the schedule_prompt tool definition
  */
@@ -31,7 +43,7 @@ export function createCronTool(
     name: "schedule_prompt",
     label: "Schedule Prompt",
     description:
-      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. command jobs are installed in the system crontab (they run even when pi is down; minute resolution) and their non-empty output is delivered to the chat they were created from. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools. For an agent job whose approach matters, set prefill to the opening of the reasoning the model should continue from when it fires.",
+      "Schedule prompts at times/intervals. For action='add', provide schedule+prompt and optionally jobType ('cron'=recurring default, 'once'=single-shot, 'interval'=repeating). Schedule formats: 6-field cron ('0 * * * * *'=every minute), ISO timestamp, relative time (+10s,+5m,+1h), or interval (5m,1h). Actions: add(needs schedule+prompt), list, remove/enable/disable/update(need jobId), cleanup. Set command=true to run the prompt as a shell command via `bash -c` instead of invoking the agent — strongly preferred for plain reminders (use `echo \"do X\"`), Signal/email sends, and script runs. command jobs are installed in the system crontab (they run even when pi is down; minute resolution) and their non-empty output is delivered to the chat they were created from. A command that is exactly `echo` with a literal text may be placed on the NAS instead, where it is sent even while this machine is off; the result says where a job went, and a refusal by the NAS is an error to pass on, not something to work around. Reserve the default (command=false, agent mode) for prompts that actually need the agent to reason, plan, or call other tools. For an agent job whose approach matters, set prefill to the opening of the reasoning the model should continue from when it fires.",
     parameters: CronToolParams,
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -53,6 +65,21 @@ export function createCronTool(
         }
       }
       
+      // The chat this call comes from. It decides which NAS credential may be used.
+      const caller = (ctx as { context?: string }).context;
+
+      /** Forget one-time messages that the NAS has sent. Best effort: they do no harm. */
+      async function dropSentMessages(): Promise<void> {
+        for (const job of storage.getAllJobs().filter((j) => isSentByNas(j))) {
+          try {
+            await placeJob(job, undefined, caller);
+          } catch {
+            continue;
+          }
+          if (storage.removeJob(job.id)) scheduler.removeJob(job.id);
+        }
+      }
+
       const action = params.action;
       const details: CronToolDetails = {
         action,
@@ -174,12 +201,14 @@ export function createCronTool(
               standalone: params.standalone ?? false,
               command: params.command ?? false,
               prefill,
-              targetContext: (ctx as any)?.context as string | undefined,
+              targetContext: caller,
               // The runner starts under cron with none of pi's environment, so the
               // hook that delivers output (e.g. to Signal) is captured now.
               notifyCommand: params.command ? process.env[NOTIFY_COMMAND_ENV] || undefined : undefined,
             };
 
+            const placement = await placeJob(undefined, job, caller);
+            job.nasId = placement.nasId;
             storage.addJob(job);
             scheduler.addJob(job);
             recordChange(job);
@@ -188,7 +217,7 @@ export function createCronTool(
               content: [
                 {
                   type: "text",
-                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}${job.prefill ? `\nReasoning prefill: ${job.prefill}` : ""}${job.command ? `\nRuns from: system crontab${(() => { const n = nextCronFire(job); return n ? ` (first run ${formatLocalDateTime(n)})` : ""; })()}` : ""}`,
+                  text: `✓ Created cron job "${job.name}" (${job.id})\nType: ${job.type}\nSchedule: ${formatSchedule(job.type, job.schedule)}\n${job.command ? "Command ($): " : "Prompt: "}${job.prompt}${job.prefill ? `\nReasoning prefill: ${job.prefill}` : ""}${whereItRuns(job, placement)}`,
                 },
               ],
               details,
@@ -205,6 +234,7 @@ export function createCronTool(
               throw new Error(`Job not found: ${params.jobId}`);
             }
 
+            const { alreadyGone } = await placeJob(job, undefined, caller);
             const removed = storage.removeJob(params.jobId);
             if (removed) {
               scheduler.removeJob(params.jobId);
@@ -214,7 +244,7 @@ export function createCronTool(
                 content: [
                   {
                     type: "text",
-                    text: `✓ Removed cron job "${job.name}" (${params.jobId})`,
+                    text: `✓ Removed cron job "${job.name}" (${params.jobId})${alreadyGone ? ALREADY_GONE : ""}`,
                   },
                 ],
                 details,
@@ -235,8 +265,10 @@ export function createCronTool(
             }
 
             const enabled = action === "enable";
-            if (!storage.updateJob(params.jobId, { enabled })) throw new Error(`Job not found: ${params.jobId}`);
-            const updated = { ...job, enabled };
+            const placement = await placeJob(job, { ...job, enabled }, caller);
+            const { nasId } = placement;
+            if (!storage.updateJob(params.jobId, { enabled, nasId })) throw new Error(`Job not found: ${params.jobId}`);
+            const updated = { ...job, enabled, nasId };
             scheduler.updateJob(params.jobId, updated);
 
             recordChange(updated);
@@ -245,7 +277,7 @@ export function createCronTool(
               content: [
                 {
                   type: "text",
-                  text: `✓ ${enabled ? "Enabled" : "Disabled"} cron job "${job.name}" (${params.jobId})`,
+                  text: `✓ ${enabled ? "Enabled" : "Disabled"} cron job "${job.name}" (${params.jobId})${whereItRuns(updated, placement)}${placement.alreadyGone ? ALREADY_GONE : ""}`,
                 },
               ],
               details,
@@ -253,6 +285,7 @@ export function createCronTool(
           }
 
           case "cleanup": {
+            await dropSentMessages();
             // Remove all disabled jobs
             const allJobs = storage.getAllJobs();
             const disabledJobs = allJobs.filter((j) => !j.enabled);
@@ -370,6 +403,8 @@ export function createCronTool(
               }
             }
 
+            const placement = await placeJob(job, { ...job, ...updates }, caller);
+            updates.nasId = placement.nasId;
             if (!storage.updateJob(params.jobId, updates)) throw new Error(`Job not found: ${params.jobId}`);
             const updated = { ...job, ...updates };
             scheduler.updateJob(params.jobId, updated);
@@ -380,7 +415,7 @@ export function createCronTool(
               content: [
                 {
                   type: "text",
-                  text: `✓ Updated cron job "${updated.name}" (${params.jobId})`,
+                  text: `✓ Updated cron job "${updated.name}" (${params.jobId})${whereItRuns(updated, placement)}${placement.alreadyGone ? ALREADY_GONE : ""}`,
                 },
               ],
               details,
@@ -388,6 +423,7 @@ export function createCronTool(
           }
 
           case "list": {
+            await dropSentMessages();
             const jobs = storage.getAllJobs();
 
             if (jobs.length === 0) {
@@ -406,16 +442,17 @@ export function createCronTool(
               const status = job.enabled ? "✓" : "✗";
               const nextHint = nextRun ? formatRelativeHint(nextRun) : "";
               const nextStr = nextRun ? `Next: ${formatLocalDateTime(nextRun)}${nextHint ? ` (${nextHint})` : ""}` : "";
-              const lastStr = job.lastRun ? `Last: ${formatISOLocal(job.lastRun)}` : "Never run";
+              const lastStr = job.nasId ? "" : job.lastRun ? `Last: ${formatISOLocal(job.lastRun)}` : "Never run";
 
               lines.push(`${status} ${job.name} (${job.id})`);
               lines.push(`  Type: ${job.type} | Recurring: ${job.type !== "once" ? "yes" : "no"} | Schedule: ${formatSchedule(job.type, job.schedule)} | Guaranteed: ${job.guaranteed ? "yes" : "no"} | Dedicated: ${job.dedicatedContext ? "yes" : "no"} | Standalone: ${job.standalone ? "yes" : "no"}`);
-              lines.push(`  ${job.command ? "Command ($, runs from system crontab): " : "Prompt: "}${job.prompt}`);
+              lines.push(`  ${job.nasId ? "Command ($, sent by the NAS): " : job.command ? "Command ($, runs from system crontab): " : "Prompt: "}${job.prompt}`);
               if (job.prefill) {
                 lines.push(`  Reasoning prefill: ${job.prefill}`);
               }
               lines.push(`  ${lastStr} ${nextStr ? `| ${nextStr}` : ""}`);
-              lines.push(`  Runs: ${job.runCount} | Status: ${job.lastStatus || "pending"}`);
+              // The NAS does not report back, so there is nothing to count here.
+              if (!job.nasId) lines.push(`  Runs: ${job.runCount} | Status: ${job.lastStatus || "pending"}`);
               if (job.description) {
                 lines.push(`  Description: ${job.description}`);
               }

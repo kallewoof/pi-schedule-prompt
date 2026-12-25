@@ -385,7 +385,7 @@ export function renderCronBlock(
   const lines: string[] = [];
   const skipped: Array<{ job: CronJob; error: string }> = [];
   for (const job of jobs) {
-    if (!job.command || !job.enabled) continue;
+    if (!job.command || !job.enabled || job.nasId) continue;
     const sched = toCrontabSchedule(job);
     if ("error" in sched) {
       skipped.push({ job, error: sched.error });

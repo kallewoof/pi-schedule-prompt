@@ -17,6 +17,7 @@ import type { Component } from "@mariozechner/pi-tui";
 import { Key } from "@mariozechner/pi-tui";
 import { Container, Markdown, Text } from "@mariozechner/pi-tui";
 import { CronStorage } from "./storage.js";
+import { isNasConfigured, placeJob, plan, URL_ENV } from "./nas.js";
 import { CronScheduler, getDedicatedActivity, promoteSessionToResumable, noteContextAgentEnd, noteContextSettled } from "./scheduler.js";
 import { createCronTool } from "./tool.js";
 import { CronWidget } from "./ui/cron-widget.js";
@@ -708,6 +709,62 @@ async function handleRetry(
     });
 }
 
+/**
+ * The chat a command acts for, which decides about NAS credentials. In a terminal
+ * it is typed by whoever owns this machine, so it may act for the job's own chat.
+ */
+function callerOf(ctx: { mode?: string; context?: string }, job: CronJob): string | undefined {
+  return ctx.mode === "tui" ? job.targetContext : ctx.context;
+}
+
+/**
+ * `/schedule-prompt to-nas`: move existing plain reminders from the crontab to the
+ * NAS. Only shows what would happen unless `confirmed`.
+ */
+export async function handleToNas(
+  confirmed: boolean,
+  ctx: { mode?: string; context?: string; ui: { notify(message: string, type?: "info" | "warning" | "error"): void } },
+  storage: CronStorage,
+  scheduler: CronScheduler
+): Promise<void> {
+  if (!isNasConfigured()) {
+    ctx.ui.notify(`${URL_ENV} is not set, so there is no NAS to move reminders to.`, "error");
+    return;
+  }
+  const lines: string[] = [];
+  let movable = 0;
+  let failed = false;
+  for (const job of storage.getAllJobs()) {
+    if (!job.command || !job.enabled || job.nasId) continue;
+    const caller = callerOf(ctx, job);
+    try {
+      if (job.type === "once" && new Date(job.schedule).getTime() <= Date.now()) {
+        lines.push(`– ${job.name}: stays, its time has passed`);
+        continue;
+      }
+      const planned = plan(job, caller);
+      if ("reason" in planned) {
+        lines.push(`– ${job.name}: stays, ${planned.reason}`);
+        continue;
+      }
+      movable++;
+      if (confirmed) {
+        // On the NAS first. Only then does the job lose its crontab entry.
+        const { nasId } = await placeJob(job, job, caller);
+        storage.updateJob(job.id, { nasId });
+        scheduler.updateJob(job.id, { ...job, nasId });
+      }
+      lines.push(`${confirmed ? "✓" : "→"} ${job.name}: ${confirmed ? "moved to" : "would move to"} the NAS`);
+    } catch (error) {
+      failed = true;
+      lines.push(`✗ ${job.name}: stays in the crontab. ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (lines.length === 0) lines.push("There are no command jobs in the crontab.");
+  if (!confirmed && movable > 0) lines.push("", "To move them: /schedule-prompt to-nas confirm");
+  ctx.ui.notify(lines.join("\n"), failed ? "warning" : "info");
+}
+
 export default async function (pi: ExtensionAPI) {
   let storage: CronStorage;
   let scheduler: CronScheduler;
@@ -961,6 +1018,7 @@ export default async function (pi: ExtensionAPI) {
       "retry [N|jobId|substring] — re-fire a job (defaults to the most recent run); " +
       "replay [N|jobId|substring] — show output of a past run; " +
       "reports — list standalone reports awaiting review; " +
+      "to-nas [confirm] — show which plain reminders can move to the NAS, or move them; " +
       "review — replay the next unread report (repeat to walk the queue); " +
       "enter [N|jobId|substring] — open a report's session for follow-ups (no arg = last reviewed); " +
       "dismiss [N|jobId|substring|all] — clear report(s) from the indicator; " +
@@ -994,6 +1052,10 @@ export default async function (pi: ExtensionAPI) {
       if (trimmed === "dismiss" || trimmed.startsWith("dismiss ")) {
         const subArg = trimmed.slice("dismiss".length).trim();
         await handleDismiss(subArg, ctx, getStorage(), refreshReportIndicator);
+        return;
+      }
+      if (trimmed === "to-nas" || trimmed === "to-nas confirm") {
+        await handleToNas(trimmed.endsWith("confirm"), ctx, getStorage(), getScheduler());
         return;
       }
       if (trimmed === "ps") {
@@ -1169,10 +1231,14 @@ export default async function (pi: ExtensionAPI) {
           const job = selectedIndex >= 0 ? jobs[selectedIndex] : undefined;
           if (job) {
             const newEnabled = !job.enabled;
-            storage.updateJob(job.id, { enabled: newEnabled });
-            const updated = { ...job, enabled: newEnabled };
-            scheduler.updateJob(job.id, updated);
-            ctx.ui.notify(`${newEnabled ? "Enabled" : "Disabled"} job: ${job.name}`, "info");
+            try {
+              const { nasId } = await placeJob(job, { ...job, enabled: newEnabled }, callerOf(ctx, job));
+              storage.updateJob(job.id, { enabled: newEnabled, nasId });
+              scheduler.updateJob(job.id, { ...job, enabled: newEnabled, nasId });
+              ctx.ui.notify(`${newEnabled ? "Enabled" : "Disabled"} job: ${job.name}`, "info");
+            } catch (error: any) {
+              ctx.ui.notify(`Error: ${error.message}`, "error");
+            }
           }
           break;
         }
@@ -1200,9 +1266,14 @@ export default async function (pi: ExtensionAPI) {
             );
 
             if (confirmed) {
-              storage.removeJob(job.id);
-              scheduler.removeJob(job.id);
-              ctx.ui.notify(`Removed job: ${job.name}`, "info");
+              try {
+                await placeJob(job, undefined, callerOf(ctx, job));
+                storage.removeJob(job.id);
+                scheduler.removeJob(job.id);
+                ctx.ui.notify(`Removed job: ${job.name}`, "info");
+              } catch (error: any) {
+                ctx.ui.notify(`Error: ${error.message}`, "error");
+              }
             }
           }
           break;

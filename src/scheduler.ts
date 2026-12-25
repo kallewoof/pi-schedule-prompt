@@ -914,11 +914,11 @@ export class CronScheduler {
     } catch (error) {
       // Nothing to install (e.g. a host without `crontab` that never had command
       // jobs): not worth an error on every start().
-      if (!jobs.some((j) => j.command && j.enabled)) return;
+      if (!jobs.some((j) => j.command && j.enabled && !j.nasId)) return;
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[scheduler] crontab sync failed: ${message}`);
       for (const job of jobs) {
-        if (job.command && job.enabled) {
+        if (job.command && job.enabled && !job.nasId) {
           this.emitChange({ type: "error", jobId: job.id, error: `crontab sync failed: ${message}` });
         }
       }
@@ -939,7 +939,7 @@ export class CronScheduler {
   private reconcileCommandJobs(now: Date): void {
     const hook = process.env[NOTIFY_COMMAND_ENV];
     for (const job of this.storage.getAllJobs()) {
-      if (!job.command) continue;
+      if (!job.command || job.nasId) continue;
       if (hook && job.targetContext && !job.notifyCommand) {
         this.storage.updateJob(job.id, { notifyCommand: hook });
       }
@@ -1493,6 +1493,7 @@ export class CronScheduler {
       pendingDedicatedRetriesGlobal.add(jobId);
       return "queued";
     }
+    if (job.nasId) throw new Error(`"${job.name}" is sent by the NAS and cannot be run from here`);
     if (job.command) {
       // Run it the way cron would, just now: a detached runner, not this process.
       this.spawnRunner(this.storage.getCwd(), jobId);

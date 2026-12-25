@@ -178,8 +178,8 @@ export async function runCronJob(
 
   let job = storage.getJob(jobId);
   // `--now` (an explicit retry) runs a disabled job too, like runJobNow always has.
-  if (!job || !job.command || (!job.enabled && !opts.force)) {
-    log(`job ${jobId} is gone, disabled, or not a command job — dropping its crontab entry`);
+  if (!job || !job.command || job.nasId || (!job.enabled && !opts.force)) {
+    log(`job ${jobId} is gone, disabled, on the NAS, or not a command job — dropping its crontab entry`);
     resync();
     return "stale";
   }

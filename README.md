@@ -87,6 +87,22 @@ A large fraction of scheduled prompts don't need the agent at all — plain remi
 
 Prefer command mode whenever the task can be expressed as a one-liner; reserve the default (agent mode) for prompts that actually need the agent to reason, plan, or call tools.
 
+#### Plain reminders on the NAS
+
+With `EQUILIBERATE_URL` set, a command job that is exactly `echo` with a literal text (no variables, substitutions, escapes, pipes, redirects or further commands) is handed to EquiLiberate's scheduled-messages API, so it arrives even while this machine is off. The extension decides that; the tool result and `list` say where a job is. Everything else stays in the crontab, including intervals and cron schedules when this machine is not in the `Asia/Tokyo` time zone.
+
+| Chat | Credential |
+|---|---|
+| Group | `AGENT_TOKEN` from the environment (family token, groups only) |
+| Private chat | the personal grant, only for its own number and only when the change is made in that chat |
+| Private chat without a grant | none: its reminders stay in the crontab |
+
+The personal grant is read from `~/.config/pi-schedule-prompt/nas-grant.json` (or `$PI_SCHEDULE_NAS_GRANT_FILE`), which must have mode 600: `{"recipient": "+<number>", "token": "<token>"}`. It is not in the environment because every chat's pi, and every command it runs, inherits that. Commands run as the same user, though, so the file mode does not stop an agent with shell access from reading it; that takes a guardrail on the path.
+
+If the NAS refuses or does not answer, the action fails with its message and nothing is changed. It never falls back to the crontab by itself.
+
+`/schedule-prompt to-nas` shows which existing reminders can move, and `/schedule-prompt to-nas confirm` moves them. Private reminders move only from their own chat or from a terminal.
+
 #### Command failure notifications
 
 To enable fallback Signal alerts for all your workspaces:
