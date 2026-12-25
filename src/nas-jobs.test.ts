@@ -7,10 +7,10 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runCronJob } from "./cron-run.js";
 import { memoryCrontab } from "./cron.js";
-import { handleToNas } from "./index.js";
 import { recipientOf } from "./nas.js";
 import { CronScheduler } from "./scheduler.js";
 import { CronStorage } from "./storage.js";
+import { moveToNas } from "./to-nas.js";
 import { createCronTool } from "./tool.js";
 import type { CronJob } from "./types.js";
 
@@ -265,20 +265,17 @@ it("a one-time message is cleaned up on both sides once it was surely sent", asy
   expect(calls.at(-1)!.method).toBe("DELETE");
 });
 
-describe("/schedule-prompt to-nas", () => {
+describe("to-nas", () => {
   const add = (id: string, change: Partial<CronJob>) =>
     storage.addJob({
       id, name: id, schedule: "0 0 8 * * *", prompt: `echo "${id}"`, enabled: true, type: "cron", runCount: 0,
       createdAt: new Date().toISOString(), command: true, targetContext: GROUP, ...change,
     });
-  async function toNas(confirmed: boolean, ctx: { mode: string; context?: string }): Promise<string> {
-    const notify = vi.fn();
-    await handleToNas(confirmed, { ...ctx, ui: { notify } }, storage, scheduler);
-    return notify.mock.calls[0]![0];
-  }
+  const move = (confirmed: boolean) => moveToNas(storage, confirmed, { io: crontab }).then((lines) => lines.join("\n"));
   beforeEach(() => {
     add("trash", {});
     add("weekly", { targetContext: OWNER });
+    add("partner", { targetContext: PARTNER });
     add("script", { prompt: "./report.sh" });
     add("old", { type: "once", schedule: "2020-01-01T00:00:00Z" });
     add("off", { enabled: false });
@@ -287,34 +284,45 @@ describe("/schedule-prompt to-nas", () => {
 
   it("only shows what would move", async () => {
     const before = crontab.text;
-    const text = await toNas(false, { mode: "rpc", context: OWNER });
+    const text = await move(false);
     expect(text).toContain("→ trash: would move");
     expect(text).toContain("→ weekly: would move");
+    expect(text).toContain("– partner: stays, there is no NAS credential");
     expect(text).toContain("– script: stays");
     expect(text).toContain("– old: stays, its time has passed");
+    expect(text).not.toContain("off:");
     expect(calls).toEqual([]);
     expect(crontab.text).toBe(before);
   });
 
   it("moves them, each with its own credential", async () => {
-    await toNas(true, { mode: "rpc", context: OWNER });
+    await move(true);
     expect(calls.map((call) => [call.body.source, call.token])).toEqual([["trash", FAMILY], ["weekly", GRANT]]);
     expect(crontab.text).not.toMatch(/job (trash|weekly)/);
-    expect(crontab.text).toContain("job script");
+    expect(crontab.text).toMatch(/job partner[^]*job script/);
+    calls = [];
+    await move(true);
+    expect(calls).toEqual([]); // nothing left to do
+  });
+
+  it("does not send twice when the crontab cannot be updated", async () => {
+    const write = vi.spyOn(crontab, "write").mockImplementation(() => {
+      throw new Error("no space");
+    });
+    expect(await move(true)).toMatch(/✓ trash: moved[^]*✗ The crontab could not be updated: no space/);
+    write.mockRestore();
+    expect(crontab.text).toContain("job trash");
+    expect(await runCronJob(dir, "trash", {}, { exec: vi.fn(), crontab, log: () => {} })).toBe("stale");
+    expect(crontab.text).not.toContain("job trash");
   });
 
   it("keeps the crontab entry of a job that the NAS refuses", async () => {
     respond = (call) =>
       call.body.source === "trash" ? refuse(503, "scheduled_messages_disabled", "Off.")() : { status: 200, body: { id: 1 } };
-    const text = await toNas(true, { mode: "rpc", context: OWNER });
-    expect(text).toContain("✗ trash: stays in the crontab. The NAS refused it: HTTP 503 scheduled_messages_disabled: Off.");
+    expect(await move(true)).toContain(
+      "✗ trash: stays in the crontab. The NAS refused it: HTTP 503 scheduled_messages_disabled: Off."
+    );
     expect(crontab.text).toContain("job trash");
     expect(crontab.text).not.toContain("job weekly");
-  });
-
-  it("does not touch private reminders from a group", async () => {
-    await toNas(true, { mode: "rpc", context: GROUP });
-    expect(calls.map((call) => call.body.source)).toEqual(["trash"]);
-    expect(crontab.text).toContain("job weekly");
   });
 });

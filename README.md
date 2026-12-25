@@ -101,7 +101,11 @@ The personal grant is read from `~/.config/pi-schedule-prompt/nas-grant.json` (o
 
 If the NAS refuses or does not answer, the action fails with its message and nothing is changed. It never falls back to the crontab by itself.
 
-`/schedule-prompt to-nas` shows which existing reminders can move, and `/schedule-prompt to-nas confirm` moves them. Private reminders move only from their own chat or from a terminal.
+To move existing reminders, run this in the workspace, with the same environment as pi (here from its `.env`). It only shows what would move until you add `--confirm`:
+
+```bash
+node --env-file=.env --disable-warning=MODULE_TYPELESS_PACKAGE_JSON <path to this repo>/src/to-nas.ts
+```
 
 #### Command failure notifications
 
