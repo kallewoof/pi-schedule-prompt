@@ -70,6 +70,9 @@ function sendOptionsFor(job: CronJob): SendUserMessageOptions {
     : { deliverAs: "followUp" };
 }
 
+/** The longest timeout Node supports, about 25 days. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
 const GUARANTEED_RETRY_DELAY_MS = 10 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 const DEDICATED_JOB_TIMEOUT_MIN = DEDICATED_JOB_TIMEOUT_MS / 60_000;
@@ -1343,15 +1346,20 @@ export class CronScheduler {
         }, job.intervalMs);
         this.intervals.set(job.id, interval);
       } else if (job.type === "once") {
-        const targetDate = new Date(job.schedule);
-        // Clamp to 0 so a schedule that became past-due between tool validation
-        // and here (e.g. storage write latency, clock race) still fires on the
-        // next event-loop tick rather than being silently dropped.
-        const delay = Math.max(0, targetDate.getTime() - Date.now());
-        const timeout = setTimeout(async () => {
-          await this.executeJobIfLeader(job);
-        }, delay);
-        this.intervals.set(job.id, timeout as any);
+        const target = new Date(job.schedule).getTime();
+        const arm = () => {
+          // Clamp to 0 so a schedule that became past-due between tool validation
+          // and here (e.g. storage write latency, clock race) still fires on the
+          // next event-loop tick rather than being silently dropped.
+          const delay = Math.max(0, target - Date.now());
+          // A longer timeout than Node can hold fires at once, so wait in steps.
+          const timeout = setTimeout(
+            () => (delay > MAX_TIMEOUT_MS ? arm() : void this.executeJobIfLeader(job)),
+            Math.min(delay, MAX_TIMEOUT_MS)
+          );
+          this.intervals.set(job.id, timeout as any);
+        };
+        arm();
       } else {
         const cron = new Cron(job.schedule, () => {
           void this.executeJobIfLeader(job);

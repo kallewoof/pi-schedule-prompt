@@ -5219,3 +5219,32 @@ describe("a guaranteed job for another context session", () => {
     expect(pi.sendUserMessageToContext).not.toHaveBeenCalled();
   });
 });
+
+describe("one-time jobs further away than a timeout can be", () => {
+  const DAY = 86_400_000;
+  // Two full steps and a rest.
+  const far = () => makeJob({ schedule: new Date(Date.now() + 60 * DAY).toISOString() });
+
+  it("fire at their time and not at once", async () => {
+    const storage = makeMockStorage([far()]);
+    const scheduler = makeScheduler(storage, makeMockPi());
+    const run = vi.spyOn(scheduler as any, "executeJobIfLeader").mockResolvedValue(undefined);
+    (scheduler as any).scheduleJob(storage.getAllJobs()[0]);
+    await vi.advanceTimersByTimeAsync(60 * DAY - 1000);
+    expect(run).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("do not fire when removed after the first step", async () => {
+    const storage = makeMockStorage([far()]);
+    const scheduler = makeScheduler(storage, makeMockPi());
+    const run = vi.spyOn(scheduler as any, "executeJobIfLeader").mockResolvedValue(undefined);
+    const [job] = storage.getAllJobs();
+    (scheduler as any).scheduleJob(job);
+    await vi.advanceTimersByTimeAsync(30 * DAY);
+    scheduler.removeJob(job!.id);
+    await vi.advanceTimersByTimeAsync(40 * DAY);
+    expect(run).not.toHaveBeenCalled();
+  });
+});
