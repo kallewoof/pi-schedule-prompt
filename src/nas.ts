@@ -20,7 +20,7 @@ import type { CronJob } from "./types.js";
 export const URL_ENV = "EQUILIBERATE_URL";
 /** Family token. It can manage messages to groups only. */
 export const FAMILY_TOKEN_ENV = "AGENT_TOKEN";
-/** Where the personal grant is, see `readGrant`. */
+/** Where the personal grants are, see `grantFor`. */
 export const GRANT_FILE_ENV = "PI_SCHEDULE_NAS_GRANT_FILE";
 
 /** The NAS reads cron expressions in this time zone. */
@@ -102,11 +102,12 @@ function grantFile(): string {
 }
 
 /**
- * The personal grant, `{"recipient": "+<number>", "token": "…"}`: it allows messages
- * to that one number. It is in a file of its own and not in the environment, which
- * every chat's pi and every command it runs inherits.
+ * The personal grant for `recipient`. The file holds one, `{"recipient": "+<number>",
+ * "token": "…"}`, or a list of them; each allows messages to that one number. They
+ * are in a file of their own and not in the environment, which every chat's pi and
+ * every command it runs inherits.
  */
-function readGrant(): { recipient: string; token: string } | undefined {
+function grantFor(recipient: string): string | undefined {
   const file = grantFile();
   let text: string;
   try {
@@ -119,20 +120,20 @@ function readGrant(): { recipient: string; token: string } | undefined {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  let grant: { recipient?: unknown; token?: unknown } | null = null;
+  let grants: Array<{ recipient?: unknown; token?: unknown } | null> = [null];
   try {
-    grant = JSON.parse(text);
+    grants = [JSON.parse(text)].flat();
   } catch {
-    // The parser's message quotes the file, which holds a secret.
+    // The parser's message quotes the file, which holds secrets.
   }
-  if (typeof grant?.recipient !== "string" || typeof grant.token !== "string" || !grant.token) {
-    throw new Error(`${file} must contain {"recipient": "+<number>", "token": "<token>"}`);
+  if (!grants.every((grant) => typeof grant?.recipient === "string" && typeof grant.token === "string" && grant.token)) {
+    throw new Error(`${file} must contain {"recipient": "+<number>", "token": "<token>"}, or a list of these`);
   }
-  return { recipient: grant.recipient, token: grant.token };
+  return grants.find((grant) => grant!.recipient === recipient)?.token as string | undefined;
 }
 
 /**
- * The token for messages to `recipient`. The personal grant is used only for its
+ * The token for messages to `recipient`. A personal grant is used only for its
  * own number and only from that very chat (`caller`), so nothing done in a group
  * can make use of it.
  */
@@ -143,9 +144,8 @@ function tokenFor(recipient: string, caller: string | undefined): { token: strin
     return { token };
   }
   if (caller !== recipient) return { reason: "it belongs to a private chat and can only be managed from there" };
-  const grant = readGrant();
-  if (grant?.recipient !== recipient) return { reason: "there is no NAS credential for this private chat" };
-  return { token: grant.token };
+  const token = grantFor(recipient);
+  return token ? { token } : { reason: "there is no NAS credential for this private chat" };
 }
 
 // ---------------------------------------------------------------------------

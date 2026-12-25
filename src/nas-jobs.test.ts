@@ -185,6 +185,18 @@ describe("the personal grant", () => {
     expect(only()).toEqual(before);
   });
 
+  it("of each person is used only in that person's chat", async () => {
+    const grants = [{ recipient: OWNER, token: GRANT }, { recipient: PARTNER, token: "partner-grant" }];
+    fs.writeFileSync(grantPath(), JSON.stringify(grants));
+    await use(OWNER, reminder);
+    await use(PARTNER, { ...reminder, name: "other" });
+    expect(calls.map((call) => [call.body.recipient, call.token])).toEqual([[OWNER, GRANT], [PARTNER, "partner-grant"]]);
+    calls = [];
+    const [owners] = storage.getAllJobs();
+    expect(await use(PARTNER, { action: "remove", jobId: owners!.id })).toContain("can only be managed from there");
+    expect(calls).toEqual([]);
+  });
+
   it("is not used in a group that has no token of its own", async () => {
     delete process.env.AGENT_TOKEN;
     expect(await use(GROUP, reminder)).toContain("✗ Error: AGENT_TOKEN is not set");

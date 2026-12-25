@@ -97,7 +97,7 @@ With `EQUILIBERATE_URL` set, a command job that is exactly `echo` with a literal
 | Private chat | the personal grant, only for its own number and only when the change is made in that chat |
 | Private chat without a grant | none: its reminders stay in the crontab |
 
-The personal grant is read from `~/.config/pi-schedule-prompt/nas-grant.json` (or `$PI_SCHEDULE_NAS_GRANT_FILE`), which must have mode 600: `{"recipient": "+<number>", "token": "<token>"}`. It is not in the environment because every chat's pi, and every command it runs, inherits that. Commands run as the same user, though, so the file mode does not stop an agent with shell access from reading it; that takes a guardrail on the path.
+The personal grant is read from `~/.config/pi-schedule-prompt/nas-grant.json` (or `$PI_SCHEDULE_NAS_GRANT_FILE`), which must have mode 600: `{"recipient": "+<number>", "token": "<token>"}`, or a list of these for several people. It is not in the environment because every chat's pi, and every command it runs, inherits that. Commands run as the same user, though, so the file mode does not stop an agent with shell access from reading it; that takes a guardrail on the path.
 
 If the NAS refuses or does not answer, the action fails with its message and nothing is changed. It never falls back to the crontab by itself.
 
