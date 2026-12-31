@@ -189,7 +189,7 @@ export class CronWidget {
   /**
    * Render the widget content
    */
-  private renderWidget(width: number, theme: any): string[] {
+  private renderWidget(width: number, theme: any): readonly string[] {
     const jobs = this.storage.getAllJobs();
 
     // Deduplicate jobs by ID (safeguard against rendering issues)
