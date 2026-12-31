@@ -2426,6 +2426,19 @@ describe("formatDedicatedRunOutput: always emits diagnostic info (Bug 2)", () =>
     expect(output).toContain("pong");
   });
 
+  it.each([
+    ["error", true],
+    ["stop", false],
+  ])("reports whether the run ended in a model error (%s)", (stopReason, expected) => {
+    const jsonl = JSON.stringify({ type: "agent_end", messages: [{ role: "assistant", content: [], stopReason }] });
+    expect(formatDedicatedRunOutput(jsonl, "", 0, false, 1).modelFailed).toBe(expected);
+  });
+
+  it("names the reason when pi-resmgr did not get the model", () => {
+    const { output } = formatDedicatedRunOutput("", "[pi-resmgr] Stopped: the model was still busy after 15m. L is taken by #7\n", 0, false, 900);
+    expect(detectFailureHint(output)).toBe("the model was still busy after 15m. L is taken by #7");
+  });
+
   it("renders thinking, tool calls, and tool results from agent_end", () => {
     const jsonl = JSON.stringify({
       type: "agent_end",
@@ -5075,6 +5088,10 @@ describe("command jobs run from the system crontab, not from pi", () => {
 // routed there, so its agent events reach a different instance than the sender.
 describe("a guaranteed job for another context session", () => {
   const CONTEXT = "+owner";
+  // Hours away from the job's 09:30, or its next run falls into the time a test skips.
+  beforeEach(() => {
+    vi.setSystemTime(new Date(2026, 5, 1, 12));
+  });
   const daily = () =>
     makeJob({
       id: "daily",

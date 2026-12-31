@@ -1105,7 +1105,7 @@ export class CronScheduler {
 
       const job = this.storage.getJob(jobId);
       if (job && job.enabled && job.guaranteed) {
-        const modelFailed = this.agentEndHasError(messages);
+        const modelFailed = endsInModelError(messages);
 
         if (!modelFailed) {
           this.captureRunRecord(job, messages, "success", turnStartTime);
@@ -1148,7 +1148,7 @@ export class CronScheduler {
       return;
     }
 
-    const modelFailed = this.agentEndHasError(messages);
+    const modelFailed = endsInModelError(messages);
 
     if (!modelFailed) {
       this.captureRunRecord(job, messages, "success", turnStartTime);
@@ -1168,7 +1168,7 @@ export class CronScheduler {
   finishContextRun(run: ContextRun): void {
     const job = this.storage.getJob(run.jobId);
     if (job) {
-      const failed = this.agentEndHasError(run.messages);
+      const failed = endsInModelError(run.messages);
       this.captureRunRecord(job, run.messages, failed ? "error" : "success", run.startTime);
       if (job.enabled && job.guaranteed) {
         if (failed) this.failContextRun(job, "Model error (retrying in 10m)");
@@ -2417,7 +2417,8 @@ export class CronScheduler {
       // A successful pi --mode json run always emits an agent_end event with at least one
       // assistant message containing text. If we didn't see that, treat as failure even
       // when the exit code is 0 (timeout-killed processes resolve with code 0 sometimes).
-      status = result.code === 0 && !result.killed && formatted.hasAgentEnd ? "success" : "error";
+      // `pi --mode json` also exits with 0 when the model request failed.
+      status = result.code === 0 && !result.killed && formatted.hasAgentEnd && !formatted.modelFailed ? "success" : "error";
     } catch (error) {
       if ((error as Error & { name?: string }).name === "AbortError") {
         // Aborted (host quit or stale-slot watchdog eviction) — exit without
@@ -2686,25 +2687,6 @@ export class CronScheduler {
     this.deferralTimers.add(timer);
   }
 
-  private agentEndHasError(messages: readonly unknown[]): boolean {
-    // Only the most recent assistant message reflects this turn's outcome.
-    // Why: scanning the whole history would flag every successful turn as failed
-    // once any earlier turn in the session had errored (e.g. an LLM-not-ready
-    // failure at session start), triggering bogus retries that then call
-    // retryLastTurn() against a successful "stop" message.
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
-      if (
-        typeof m === "object" &&
-        m !== null &&
-        (m as Record<string, unknown>)["role"] === "assistant"
-      ) {
-        return (m as Record<string, unknown>)["stopReason"] === "error";
-      }
-    }
-    return false;
-  }
-
   private emitChange(event: CronChangeEvent): void {
     // `pi.events` is a PER-SESSION EventBus: pi-mono builds a fresh
     // DefaultResourceLoader (hence a fresh createEventBus()) for every
@@ -2778,6 +2760,25 @@ export class CronScheduler {
   }
 }
 
+function endsInModelError(messages: readonly unknown[]): boolean {
+  // Only the most recent assistant message reflects this turn's outcome.
+  // Why: scanning the whole history would flag every successful turn as failed
+  // once any earlier turn in the session had errored (e.g. an LLM-not-ready
+  // failure at session start), triggering bogus retries that then call
+  // retryLastTurn() against a successful "stop" message.
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (
+      typeof m === "object" &&
+      m !== null &&
+      (m as Record<string, unknown>)["role"] === "assistant"
+    ) {
+      return (m as Record<string, unknown>)["stopReason"] === "error";
+    }
+  }
+  return false;
+}
+
 /**
  * Format a dedicated subprocess run for storage as `RunRecord.output`.
  * Always emits a diagnostic header so empty/timeout runs aren't blank.
@@ -2790,10 +2791,11 @@ export function formatDedicatedRunOutput(
   killed: boolean,
   durationS: number,
   truncated = false
-): { output: string; blocks: RunOutputBlock[]; hasAgentEnd: boolean; sessionId: string | null; tailSnippet: string } {
+): { output: string; blocks: RunOutputBlock[]; hasAgentEnd: boolean; modelFailed: boolean; sessionId: string | null; tailSnippet: string } {
   const header = `[exit=${code} killed=${killed} duration=${durationS}s]` + (truncated ? " [truncated=true]" : "");
   const events: Array<Record<string, unknown>> = [];
   let hasAgentEnd = false;
+  let modelFailed = false;
   // The first JSON line in `pi --mode json` is the session header
   // ({ type: "session", id, ... }). Capture its id so the caller can locate
   // the on-disk session file (`<session-dir>/*_${id}.jsonl`) for enter/replay.
@@ -2822,6 +2824,7 @@ export function formatDedicatedRunOutput(
     const ev = events[i];
     if (ev["type"] === "agent_end" && Array.isArray(ev["messages"])) {
       messagesToRender = ev["messages"] as Array<Record<string, unknown>>;
+      modelFailed = endsInModelError(messagesToRender);
       break;
     }
   }
@@ -2912,6 +2915,7 @@ export function formatDedicatedRunOutput(
     output,
     blocks: capBlocks(blocks, RUN_OUTPUT_MAX_BYTES),
     hasAgentEnd,
+    modelFailed,
     sessionId,
     tailSnippet,
   };
@@ -3080,6 +3084,9 @@ export function detectFailureHint(output: string, tailSnippet?: string): string 
   if (/Read-only file system/.test(output)) {
     return `subprocess reported "Read-only file system" — the dedicated job's writes were rejected. Check sandboxing (bwrap/firejail/etc.) on the pi binary path.`;
   }
+  // pi-resmgr stopped the run because it did not get the model; it says why on stderr.
+  const noModelMatch = output.match(/\[pi-resmgr\] Stopped: (.+)/);
+  if (noModelMatch) return noModelMatch[1];
   if (/Connection error\.|ECONNREFUSED|ENETUNREACH|ETIMEDOUT/.test(output)) {
     return `network/connection error talking to the model provider. Likely transient — the next 10-min retry should clear it.`;
   }
